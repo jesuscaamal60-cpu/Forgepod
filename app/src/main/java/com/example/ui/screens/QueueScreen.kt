@@ -26,6 +26,8 @@ import androidx.compose.material.icons.filled.HourglassTop
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Transform
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -62,6 +64,8 @@ import kotlin.math.roundToInt
 fun QueueScreen(
     jobs: List<ConversionJob>,
     batchStats: BatchConversionStats,
+    pendingMissingInfoCount: Int,
+    onOpenPendingInfo: () -> Unit,
     onClearCompleted: () -> Unit
 ) {
     val context = LocalContext.current
@@ -140,6 +144,51 @@ fun QueueScreen(
                     if (batchStats.isActive) {
                         item(key = "batch_telemetry_header") {
                             BatchTelemetryHeaderCard(stats = batchStats)
+                        }
+                    }
+
+                    if (!batchStats.isActive && pendingMissingInfoCount > 0) {
+                        item(key = "pending_missing_info_banner") {
+                            Card(
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("queue_pending_info_card")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Edit,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "$pendingMissingInfoCount pista(s) con información faltante",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = "Se pasaron a Pendientes para que completes artista, álbum o carátula.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                        )
+                                    }
+                                    Button(
+                                        onClick = onOpenPendingInfo,
+                                        modifier = Modifier.testTag("go_to_pending_info_button")
+                                    ) {
+                                        Text("Completar")
+                                    }
+                                }
+                            }
                         }
                     }
 

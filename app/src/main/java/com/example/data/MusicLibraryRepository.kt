@@ -440,9 +440,10 @@ class MusicLibraryRepository(private val context: Context) {
         format: OutputAudioFormat,
         draft: SongMetadataDraft,
         durationMs: Long,
-        organizeByArtistAlbum: Boolean = true
+        organizeByArtistAlbum: Boolean = true,
+        fallbackTitle: String? = null
     ): Pair<Uri, String> = withContext(Dispatchers.IO) {
-        val dest = buildOrganizedDestination(draft, format.extension, organizeByArtistAlbum)
+        val dest = buildOrganizedDestination(draft, format.extension, organizeByArtistAlbum, fallbackTitle)
         publishFileToMusicPodForge(
             sourceFile = tempFile,
             subFolderPath = dest.subFolderPath,
@@ -579,10 +580,14 @@ class MusicLibraryRepository(private val context: Context) {
         fun buildOrganizedDestination(
             draft: SongMetadataDraft,
             extension: String,
-            organizeByArtistAlbum: Boolean
+            organizeByArtistAlbum: Boolean,
+            fallbackTitle: String? = null
         ): OrganizedDestination {
             val cleanExt = extension.lowercase().trimStart('.')
-            val titlePart = sanitizeSegment(draft.title, fallback = "Pista")
+            val titlePart = sanitizeSegment(
+                draft.title.ifBlank { fallbackTitle ?: "" },
+                fallback = "Pista"
+            )
             val trackNum = draft.trackNumber.trim().substringBefore('/').toIntOrNull()
             val trackPrefix = if (trackNum != null && trackNum > 0) {
                 String.format(java.util.Locale.US, "%02d - ", trackNum)

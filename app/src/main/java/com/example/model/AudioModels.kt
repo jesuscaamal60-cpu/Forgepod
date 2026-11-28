@@ -178,13 +178,30 @@ data class SongItem(
     val shouldHideWhenHidingConverted: Boolean
         get() = isConvertedSource && !isPodForgeExport
 
+    val hasMissingArtist: Boolean
+        get() = artist.isBlank() ||
+            artist.equals("Artista desconocido", ignoreCase = true) ||
+            artist.equals("<unknown>", ignoreCase = true) ||
+            artist.equals("unknown", ignoreCase = true) ||
+            artist.equals("unknown artist", ignoreCase = true)
+
+    val hasMissingAlbum: Boolean
+        get() = album.isBlank() ||
+            album.equals("Álbum desconocido", ignoreCase = true) ||
+            album.equals("<unknown>", ignoreCase = true) ||
+            album.equals("unknown", ignoreCase = true) ||
+            album.equals("unknown album", ignoreCase = true)
+
+    val missingInfoLabels: List<String>
+        get() = buildList {
+            if (hasMissingTitle) add("título")
+            if (hasMissingArtist) add("artista")
+            if (hasMissingAlbum) add("álbum")
+            if (!hasEmbeddedArt) add("carátula")
+        }
+
     val hasMissingInfo: Boolean
-        get() = hasMissingTitle ||
-            artist.isBlank() ||
-            artist == "Artista desconocido" ||
-            album.isBlank() ||
-            album == "Álbum desconocido" ||
-            !hasEmbeddedArt
+        get() = hasMissingTitle || hasMissingArtist || hasMissingAlbum || !hasEmbeddedArt
 
     val isUnconvertedPending: Boolean
         get() = !isConvertedOrExport && needsConversion

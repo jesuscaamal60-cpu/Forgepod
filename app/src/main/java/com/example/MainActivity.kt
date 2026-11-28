@@ -100,6 +100,7 @@ fun PodForgeApp(vm: PodForgeViewModel = viewModel()) {
     val libraryState by vm.libraryState.collectAsStateWithLifecycle()
     val jobs by vm.conversionJobs.collectAsStateWithLifecycle()
     val batchStats by vm.batchConversionStats.collectAsStateWithLifecycle()
+    val batchPendingInfoCount by vm.batchPendingInfoCount.collectAsStateWithLifecycle()
     val folderScanSummary by vm.folderScanSummary.collectAsStateWithLifecycle()
     val playbackState by vm.playbackState.collectAsStateWithLifecycle()
 
@@ -317,8 +318,8 @@ fun PodForgeApp(vm: PodForgeViewModel = viewModel()) {
                                         folderPickerLauncher.launch(null)
                                     },
                                     onDismissFolderScan = vm::dismissFolderScanSummary,
-                                    onConvertFolderSongs = { onlyIncompatible ->
-                                        vm.convertFolderSongs(onlyIncompatible)
+                                    onConvertFolderSongs = { onlyIncompatible, format, sampleRate ->
+                                        vm.convertFolderSongs(onlyIncompatible, format, sampleRate)
                                         navController.navigate(QueueRoute) {
                                             launchSingleTop = true
                                         }
@@ -340,8 +341,8 @@ fun PodForgeApp(vm: PodForgeViewModel = viewModel()) {
                                     onProcessCoverUri = vm::processCoverImageUri,
                                     onLoadSelectionOwnArtwork = vm::loadSelectionOwnArtworkBytes,
                                     onApplyBatchMetadata = vm::applyBatchMetadata,
-                                    onEnqueueBatchOptimize = { songs ->
-                                        vm.enqueueBatchOptimization(songs)
+                                    onEnqueueBatchOptimize = { songs, format, sampleRate ->
+                                        vm.enqueueBatchOptimization(songs, format, sampleRate)
                                         navController.navigate(QueueRoute) {
                                             launchSingleTop = true
                                         }
@@ -354,6 +355,17 @@ fun PodForgeApp(vm: PodForgeViewModel = viewModel()) {
                                 QueueScreen(
                                     jobs = jobs,
                                     batchStats = batchStats,
+                                    pendingMissingInfoCount = batchPendingInfoCount,
+                                    onOpenPendingInfo = {
+                                        vm.openPendingMissingInfoCategory()
+                                        navController.navigate(LibraryRoute) {
+                                            popUpTo(navController.graph.findStartDestination().id) {
+                                                saveState = true
+                                            }
+                                            launchSingleTop = true
+                                            restoreState = true
+                                        }
+                                    },
                                     onClearCompleted = vm::clearCompletedJobs
                                 )
                             }

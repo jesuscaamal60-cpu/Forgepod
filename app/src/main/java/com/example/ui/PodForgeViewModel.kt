@@ -127,6 +127,9 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
     private val _batchStats = MutableStateFlow(BatchConversionStats())
     val batchConversionStats: StateFlow<BatchConversionStats> = _batchStats.asStateFlow()
 
+    private val _batchPendingInfoCount = MutableStateFlow(0)
+    val batchPendingInfoCount: StateFlow<Int> = _batchPendingInfoCount.asStateFlow()
+
     private val _events = MutableSharedFlow<UiEvent>()
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
@@ -362,7 +365,11 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
         _folderScanSummary.value = null
     }
 
-    fun convertFolderSongs(onlyIncompatible: Boolean) {
+    fun convertFolderSongs(
+        onlyIncompatible: Boolean,
+        format: OutputAudioFormat = preferences.value.defaultOutputFormat,
+        sampleRateHz: Int = preferences.value.targetSampleRateHz
+    ) {
         val summary = _folderScanSummary.value ?: return
         _folderScanSummary.value = null
         val targets = if (onlyIncompatible) {
@@ -376,7 +383,7 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
             }
             return
         }
-        enqueueBatchOptimization(targets)
+        enqueueBatchOptimization(targets, format, sampleRateHz)
     }
 
     fun updateSearchQuery(query: String) {
@@ -389,6 +396,16 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
             _activeArtistFilter.value = null
             _activeAlbumFilter.value = null
         }
+        if (mode == LibraryViewMode.NEEDS_ACTION || mode == LibraryViewMode.MISSING_INFO) {
+            _batchPendingInfoCount.value = 0
+        }
+    }
+
+    fun openPendingMissingInfoCategory() {
+        _viewMode.value = LibraryViewMode.NEEDS_ACTION
+        _activeArtistFilter.value = null
+        _activeAlbumFilter.value = null
+        _batchPendingInfoCount.value = 0
     }
 
     fun setSortOption(option: LibrarySortOption) {
@@ -559,7 +576,8 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
         albumArtist: String?,
         year: String?,
         genre: String?,
-        coverArtJpeg: ByteArray?
+        coverArtJpeg: ByteArray?,
+        conversionFormat: OutputAudioFormat? = null
     ) {
         val targets = _allSongs.value.filter { it.id in songIds }
         if (targets.isEmpty()) return
@@ -572,6 +590,7 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
             var legacyIntentSender: IntentSender? = null
             try {
                 val prefs = preferences.value
+                val targetFormat = conversionFormat ?: prefs.defaultOutputFormat
                 val processedArt = coverArtJpeg?.let { bytes ->
                     withContext(Dispatchers.IO) {
                         ArtworkProcessor.processBytes(bytes, prefs.artworkResolution.pixels) ?: bytes
@@ -599,7 +618,7 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
                         enqueueConversionInternal(
                             song = song,
                             draft = draft,
-                            format = prefs.defaultOutputFormat,
+                            format = targetFormat,
                             sampleRateHz = prefs.targetSampleRateHz
                         )
                         convertedCount++
@@ -628,7 +647,9 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
                         ?: legacyIntentSender
                     if (batchSender != null) {
                         pendingRetryAction = {
-                            applyBatchMetadata(songIds, artist, album, albumArtist, year, genre, coverArtJpeg)
+                            applyBatchMetadata(
+                                songIds, artist, album, albumArtist, year, genre, coverArtJpeg, conversionFormat
+                            )
                         }
                         _events.emit(UiEvent.RequestWriteApproval(batchSender))
                         return@launch
@@ -639,7 +660,7 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
                 refreshLibrary()
                 val msg = buildString {
                     if (updatedCount > 0) append("$updatedCount pista(s) actualizadas sin duplicar. ")
-                    if (convertedCount > 0) append("$convertedCount pista(s) enviadas a la cola de conversión iPod.")
+                    if (convertedCount > 0) append("$convertedCount pista(s) enviadas a la cola (${targetFormat.shortLabel}).")
                 }.trim().ifBlank { "Operación en lote completada" }
                 _events.emit(UiEvent.ShowMessage(msg))
             } finally {
@@ -670,8 +691,8 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
             }
             val finalDraft = (draft ?: SongMetadataDraft(
                 title = song.title,
-                artist = song.artist,
-                album = song.album,
+                artist = if (song.hasMissingArtist) "" else song.artist,
+                album = if (song.hasMissingAlbum) "" else song.album,
                 albumArtist = song.albumArtist,
                 trackNumber = song.trackNumber,
                 year = song.year,
@@ -684,9 +705,14 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun enqueueBatchOptimization(songs: List<SongItem>) {
+    fun enqueueBatchOptimization(
+        songs: List<SongItem>,
+        format: OutputAudioFormat = preferences.value.defaultOutputFormat,
+        sampleRateHz: Int = preferences.value.targetSampleRateHz
+    ) {
         if (songs.isEmpty()) return
         val prefs = preferences.value
+        _batchPendingInfoCount.value = 0
         viewModelScope.launch {
             for (song in songs) {
                 val art = loadEmbeddedArtworkBytes(song)?.let { raw ->
@@ -695,9 +721,9 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 val draft = SongMetadataDraft(
-                    title = song.title,
-                    artist = song.artist,
-                    album = song.album,
+                    title = if (song.hasMissingTitle) "" else song.title,
+                    artist = if (song.hasMissingArtist) "" else song.artist,
+                    album = if (song.hasMissingAlbum) "" else song.album,
                     albumArtist = song.albumArtist,
                     trackNumber = song.trackNumber,
                     year = song.year,
@@ -707,12 +733,12 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
                 enqueueConversionInternal(
                     song = song,
                     draft = draft,
-                    format = prefs.defaultOutputFormat,
-                    sampleRateHz = prefs.targetSampleRateHz
+                    format = format,
+                    sampleRateHz = sampleRateHz
                 )
             }
             clearSelection()
-            _events.emit(UiEvent.ShowMessage("${songs.size} pista(s) enviadas a conversión iPod"))
+            _events.emit(UiEvent.ShowMessage("${songs.size} pista(s) enviadas a conversión (${format.shortLabel})"))
         }
     }
 
@@ -780,6 +806,7 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
             } else {
                 1
             }
+            val completedOutputsWithMissingCheck = java.util.Collections.synchronizedList(mutableListOf<Pair<Uri, Boolean>>())
             val workers = (0 until concurrency).map {
                 launch(Dispatchers.IO) {
                     while (isActive) {
@@ -827,8 +854,18 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
                                     format = claimed.targetFormat,
                                     draft = draft,
                                     durationMs = song.durationMs,
-                                    organizeByArtistAlbum = preferences.value.organizeByArtistAlbum
+                                    organizeByArtistAlbum = preferences.value.organizeByArtistAlbum,
+                                    fallbackTitle = song.title.ifBlank { song.displayName.substringBeforeLast('.') }
                                 )
+                                val draftMissingInfo = draft.title.isBlank() ||
+                                    song.hasMissingTitle ||
+                                    draft.artist.isBlank() ||
+                                    draft.artist.equals("Artista desconocido", ignoreCase = true) ||
+                                    draft.album.isBlank() ||
+                                    draft.album.equals("Álbum desconocido", ignoreCase = true) ||
+                                    (draft.coverArtJpeg == null || draft.coverArtRemoved)
+                                completedOutputsWithMissingCheck.add(publishedUri to draftMissingInfo)
+
                                 val newKeys = buildList {
                                     add(song.contentUri.toString())
                                     song.conversionSignature()?.let { add(it) }
@@ -879,7 +916,34 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
             workers.forEach { it.join() }
             timerTickerJob?.cancel()
             refreshBatchStats()
-            refreshLibrary()
+
+            _isLoading.value = true
+            try {
+                val model = preferences.value.iPodModel
+                val loaded = libraryRepo.loadLibrary(model)
+                _allSongs.value = loaded
+                val completedUriSet = completedOutputsWithMissingCheck.map { it.first.toString() }.toSet()
+                val loadedMissing = loaded.count {
+                    it.contentUri.toString() in completedUriSet && it.hasMissingInfo
+                }
+                val batchMissingCount = maxOf(
+                    loadedMissing,
+                    completedOutputsWithMissingCheck.count { it.second }
+                )
+                if (batchMissingCount > 0) {
+                    _batchPendingInfoCount.value = batchMissingCount
+                    _viewMode.value = LibraryViewMode.NEEDS_ACTION
+                    _activeArtistFilter.value = null
+                    _activeAlbumFilter.value = null
+                    _events.emit(
+                        UiEvent.ShowMessage(
+                            "Conversión lista · $batchMissingCount pista(s) con información faltante pasadas a Pendientes"
+                        )
+                    )
+                }
+            } finally {
+                _isLoading.value = false
+            }
         }
     }
 

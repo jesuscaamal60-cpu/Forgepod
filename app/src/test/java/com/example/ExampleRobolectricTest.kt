@@ -105,4 +105,28 @@ class ExampleRobolectricTest {
     assertTrue(enriched[3].hasMissingInfo)
     assertTrue(enriched[3].isPendingOrMissingInfo)
   }
+
+  @Test
+  fun `converted podforge track missing album or art stays visible and enters Pendientes`() {
+    val convertedMissingArt = SongItem(
+      id = 10L,
+      contentUri = Uri.parse("content://media/external/audio/media/10"),
+      displayName = "Pista.m4a",
+      title = "Pista",
+      artist = "Artista desconocido",
+      album = "Álbum desconocido",
+      formatLabel = "ALAC",
+      hasEmbeddedArt = false,
+      isPodForgeExport = true,
+      compatibilityStatus = CompatibilityStatus.NEEDS_OPTIMIZATION
+    )
+
+    assertTrue(convertedMissingArt.isIPodCompatibleAudio)
+    assertFalse(convertedMissingArt.shouldHideWhenHidingConverted)
+    assertTrue(convertedMissingArt.hasMissingArtist)
+    assertTrue(convertedMissingArt.hasMissingAlbum)
+    assertTrue(convertedMissingArt.hasMissingInfo)
+    assertTrue(convertedMissingArt.isPendingOrMissingInfo)
+    assertEquals(listOf("artista", "álbum", "carátula"), convertedMissingArt.missingInfoLabels)
+  }
 }

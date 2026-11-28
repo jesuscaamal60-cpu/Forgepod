@@ -46,9 +46,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material3.FilterChip
+import com.example.model.OutputAudioFormat
+
 @Composable
 fun BatchEditDialog(
     selectedCount: Int,
+    needsConversionCount: Int = 0,
+    defaultOutputFormat: OutputAudioFormat = OutputAudioFormat.AAC_320,
     initialArtist: String = "",
     initialAlbum: String = "",
     initialAlbumArtist: String = "",
@@ -61,7 +67,8 @@ fun BatchEditDialog(
         albumArtist: String?,
         year: String?,
         genre: String?,
-        coverArtJpeg: ByteArray?
+        coverArtJpeg: ByteArray?,
+        conversionFormat: OutputAudioFormat?
     ) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -72,6 +79,7 @@ fun BatchEditDialog(
     var genre by remember { mutableStateOf("") }
     var coverBytes by remember { mutableStateOf<ByteArray?>(null) }
     var coverStatusMsg by remember { mutableStateOf<String?>(null) }
+    var selectedFormat by remember(defaultOutputFormat) { mutableStateOf(defaultOutputFormat) }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -231,6 +239,28 @@ fun BatchEditDialog(
                             .testTag("batch_genre_input")
                     )
                 }
+
+                if (needsConversionCount > 0) {
+                    Text(
+                        text = "Formato de conversión ($needsConversionCount por convertir)",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutputAudioFormat.entries.forEach { fmt ->
+                            FilterChip(
+                                selected = selectedFormat == fmt,
+                                onClick = { selectedFormat = fmt },
+                                label = { Text(fmt.shortLabel) },
+                                modifier = Modifier.testTag("batch_edit_format_${fmt.name.lowercase()}")
+                            )
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
@@ -242,7 +272,8 @@ fun BatchEditDialog(
                         albumArtist.takeIf { it.isNotBlank() },
                         year.takeIf { it.isNotBlank() },
                         genre.takeIf { it.isNotBlank() },
-                        coverBytes
+                        coverBytes,
+                        selectedFormat.takeIf { needsConversionCount > 0 }
                     )
                 },
                 modifier = Modifier.testTag("batch_apply_button")

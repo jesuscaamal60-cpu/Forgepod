@@ -72,8 +72,10 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,9 +93,11 @@ import com.example.model.FolderScanSummary
 import com.example.model.IPodPreferences
 import com.example.model.LibrarySortOption
 import com.example.model.LibraryViewMode
+import com.example.model.OutputAudioFormat
 import com.example.model.SongItem
 import com.example.ui.LibraryUiState
 import com.example.ui.components.AlbumArtThumbnail
+import com.example.ui.components.BatchConvertFormatDialog
 import com.example.ui.components.BatchEditDialog
 import com.example.ui.components.CompatibilityBadge
 import com.example.ui.components.PermissionEmptyState
@@ -113,7 +117,7 @@ fun LibraryScreen(
     onImportAudioFiles: () -> Unit,
     onImportFolder: () -> Unit,
     onDismissFolderScan: () -> Unit,
-    onConvertFolderSongs: (onlyIncompatible: Boolean) -> Unit,
+    onConvertFolderSongs: (onlyIncompatible: Boolean, format: OutputAudioFormat, sampleRateHz: Int) -> Unit,
     onRefresh: () -> Unit,
     onSearchChange: (String) -> Unit,
     onViewModeChange: (LibraryViewMode) -> Unit,
@@ -135,14 +139,16 @@ fun LibraryScreen(
         albumArtist: String?,
         year: String?,
         genre: String?,
-        coverArtJpeg: ByteArray?
+        coverArtJpeg: ByteArray?,
+        conversionFormat: OutputAudioFormat?
     ) -> Unit,
-    onEnqueueBatchOptimize: (List<SongItem>) -> Unit,
+    onEnqueueBatchOptimize: (List<SongItem>, OutputAudioFormat, Int) -> Unit,
     onToggleHideConverted: (Boolean) -> Unit
 ) {
     var showSortMenu by remember { mutableStateOf(false) }
     var showBatchEditDialog by remember { mutableStateOf(false) }
     var batchDialogAlbumHint by remember { mutableStateOf<AlbumGroup?>(null) }
+    var songsPendingFormatChoice by remember { mutableStateOf<List<SongItem>?>(null) }
 
     val selectionMode = state.selectedSongIds.isNotEmpty()
 
@@ -192,7 +198,9 @@ fun LibraryScreen(
                     IconButton(
                         onClick = {
                             val chosen = state.visibleSongs.filter { it.id in state.selectedSongIds }
-                            onEnqueueBatchOptimize(chosen)
+                            if (chosen.isNotEmpty()) {
+                                songsPendingFormatChoice = chosen
+                            }
                         },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
@@ -543,7 +551,7 @@ fun LibraryScreen(
                                                 }
                                                 Spacer(Modifier.width(8.dp))
                                                 Button(
-                                                    onClick = { onEnqueueBatchOptimize(needsConversionList) },
+                                                    onClick = { songsPendingFormatChoice = needsConversionList },
                                                     colors = ButtonDefaults.buttonColors(
                                                         containerColor = MaterialTheme.colorScheme.primary
                                                     ),
@@ -629,8 +637,13 @@ fun LibraryScreen(
     }
 
     if (showBatchEditDialog) {
+        val selectedNeedsConv = state.visibleSongs.count {
+            it.id in state.selectedSongIds && it.needsConversion
+        }
         BatchEditDialog(
             selectedCount = state.selectedSongIds.size,
+            needsConversionCount = selectedNeedsConv,
+            defaultOutputFormat = preferences.defaultOutputFormat,
             initialArtist = batchDialogAlbumHint?.artist ?: "",
             initialAlbum = batchDialogAlbumHint?.name ?: "",
             initialAlbumArtist = batchDialogAlbumHint?.artist ?: "",
@@ -640,7 +653,7 @@ fun LibraryScreen(
                 showBatchEditDialog = false
                 batchDialogAlbumHint = null
             },
-            onApply = { artist, album, albumArtist, year, genre, coverBytes ->
+            onApply = { artist, album, albumArtist, year, genre, coverBytes, conversionFormat ->
                 showBatchEditDialog = false
                 batchDialogAlbumHint = null
                 onApplyBatchMetadata(
@@ -650,13 +663,32 @@ fun LibraryScreen(
                     albumArtist,
                     year,
                     genre,
-                    coverBytes
+                    coverBytes,
+                    conversionFormat
                 )
             }
         )
     }
 
+    songsPendingFormatChoice?.let { batchSongs ->
+        BatchConvertFormatDialog(
+            songs = batchSongs,
+            preferences = preferences,
+            onDismiss = { songsPendingFormatChoice = null },
+            onConfirm = { chosenFormat, chosenSampleRate ->
+                songsPendingFormatChoice = null
+                onEnqueueBatchOptimize(batchSongs, chosenFormat, chosenSampleRate)
+            }
+        )
+    }
+
     if (folderScanSummary != null) {
+        var folderFormat by remember(folderScanSummary.folderName) {
+            mutableStateOf(preferences.defaultOutputFormat)
+        }
+        var folderSampleRate by remember(folderScanSummary.folderName) {
+            mutableIntStateOf(preferences.targetSampleRateHz)
+        }
         AlertDialog(
             onDismissRequest = onDismissFolderScan,
             title = {
@@ -670,33 +702,56 @@ fun LibraryScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Se encontraron ${folderScanSummary.totalCount} archivo(s) de música (${folderScanSummary.incompatibleCount} incompatibles con iPod). Todos se agregaron a tu biblioteca.",
+                        text = "Se encontraron ${folderScanSummary.totalCount} archivo(s) de música (${folderScanSummary.incompatibleCount} incompatibles con iPod). Las pistas sin artista, álbum o carátula pasarán a Pendientes al terminar.",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        text = "Formato de destino: ${preferences.defaultOutputFormat.displayName} · ${preferences.targetSampleRateHz / 1000.0} kHz",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
+                        text = "Formato de destino",
+                        style = MaterialTheme.typography.titleSmall
                     )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutputAudioFormat.entries.forEach { fmt ->
+                            FilterChip(
+                                selected = folderFormat == fmt,
+                                onClick = { folderFormat = fmt },
+                                label = { Text(fmt.shortLabel) },
+                                modifier = Modifier.testTag("folder_format_${fmt.name.lowercase()}")
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(44_100 to "44.1 kHz", 48_000 to "48 kHz").forEach { (rate, label) ->
+                            FilterChip(
+                                selected = folderSampleRate == rate,
+                                onClick = { folderSampleRate = rate },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(4.dp))
                     Button(
-                        onClick = { onConvertFolderSongs(false) },
+                        onClick = { onConvertFolderSongs(false, folderFormat, folderSampleRate) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("convert_entire_folder_button")
                     ) {
                         Icon(Icons.Filled.Transform, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Convertir todos (${folderScanSummary.totalCount})")
+                        Text("Convertir todos a ${folderFormat.shortLabel} (${folderScanSummary.totalCount})")
                     }
                     if (folderScanSummary.incompatibleCount in 1 until folderScanSummary.totalCount) {
                         OutlinedButton(
-                            onClick = { onConvertFolderSongs(true) },
+                            onClick = { onConvertFolderSongs(true, folderFormat, folderSampleRate) },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("convert_folder_incompatible_button")
                         ) {
-                            Text("Solo los incompatibles (${folderScanSummary.incompatibleCount})")
+                            Text("Solo incompatibles (${folderScanSummary.incompatibleCount})")
                         }
                     }
                 }
@@ -911,6 +966,16 @@ private fun SongRowCard(
                             )
                         }
                     }
+                }
+                if (song.hasMissingInfo) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = "Falta info: ${song.missingInfoLabels.joinToString(", ")}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = WarnAmber,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
