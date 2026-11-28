@@ -48,11 +48,20 @@ object AudioTranscoder {
         try {
             onProgress(0.03f, "Analizando pista de audio…")
 
-            // Fast-path: if source is already AAC M4A at compatible sample rate & high bitrate,
+            // Fast-path: if source is already AAC M4A or ALAC M4A at compatible sample rate,
             // skip full decode/re-encode and copy + re-tag directly in < 0.3s.
             if (allowFastPassthrough &&
                 (outputFormat == OutputAudioFormat.AAC_320 || outputFormat == OutputAudioFormat.AAC_256) &&
                 tryFastCopyCompatibleM4a(context, sourceUri, targetSampleRateHz, outputFormat.bitrateBps, outFile)
+            ) {
+                onProgress(0.85f, "Incrustando carátula y etiquetas MP4…")
+                Mp4AtomTagger.writeTagsToM4a(outFile, metadata)
+                onProgress(0.99f, "Guardando en Music/PodForge…")
+                return@withContext outFile
+            }
+            if (allowFastPassthrough &&
+                outputFormat == OutputAudioFormat.ALAC_LOSSLESS &&
+                tryFastCopyCompatibleAlacM4a(context, sourceUri, targetSampleRateHz, outFile)
             ) {
                 onProgress(0.85f, "Incrustando carátula y etiquetas MP4…")
                 Mp4AtomTagger.writeTagsToM4a(outFile, metadata)
@@ -70,6 +79,20 @@ object AudioTranscoder {
                         outM4aFile = outFile,
                         onProgress = { p ->
                             onProgress(0.05f + p * 0.87f, "Convirtiendo a ${outputFormat.shortLabel}…")
+                        }
+                    )
+                    onProgress(0.94f, "Incrustando carátula y etiquetas MP4…")
+                    Mp4AtomTagger.writeTagsToM4a(outFile, metadata)
+                }
+                OutputAudioFormat.ALAC_LOSSLESS -> {
+                    streamDecodedPcmToAlacM4a(
+                        context = context,
+                        sourceUri = sourceUri,
+                        targetSampleRateHz = targetSampleRateHz,
+                        cacheDir = cacheDir,
+                        outM4aFile = outFile,
+                        onProgress = { p ->
+                            onProgress(0.05f + p * 0.87f, "Generando M4A (ALAC) sin pérdida…")
                         }
                     )
                     onProgress(0.94f, "Incrustando carátula y etiquetas MP4…")
@@ -148,6 +171,48 @@ object AudioTranscoder {
             if (!isM4aContainer) return false
             if (sampleRate != targetSampleRateHz || channels > 2) return false
             if (bitrate in 1 until (targetBitrateBps - 16_000)) return false
+
+            context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                FileOutputStream(outFile).use { output ->
+                    input.copyTo(output, 64 * 1024)
+                }
+            } ?: return false
+            outFile.length() > 0L
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                extractor.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun tryFastCopyCompatibleAlacM4a(
+        context: Context,
+        sourceUri: Uri,
+        targetSampleRateHz: Int,
+        outFile: File
+    ): Boolean {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(context, sourceUri, null)
+            if (extractor.trackCount != 1) return false
+            val fmt = extractor.getTrackFormat(0)
+            val mime = fmt.getString(MediaFormat.KEY_MIME)?.lowercase() ?: return false
+            if (!mime.contains("alac")) return false
+
+            val sampleRate = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else {
+                0
+            }
+            val channels = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            } else {
+                2
+            }
+            if (sampleRate != targetSampleRateHz || channels > 2) return false
 
             context.contentResolver.openInputStream(sourceUri)?.use { input ->
                 FileOutputStream(outFile).use { output ->
@@ -516,6 +581,34 @@ object AudioTranscoder {
                 muxer?.release()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private suspend fun streamDecodedPcmToAlacM4a(
+        context: Context,
+        sourceUri: Uri,
+        targetSampleRateHz: Int,
+        cacheDir: File,
+        outM4aFile: File,
+        onProgress: (Float) -> Unit
+    ) {
+        val throttler = ProgressThrottler(onProgress)
+        val writer = AlacMp4Writer(sampleRateHz = targetSampleRateHz, tempDir = cacheDir)
+        try {
+            streamDecodePcm(
+                context = context,
+                sourceUri = sourceUri,
+                targetSampleRateHz = targetSampleRateHz,
+                onChunk = { chunk, progress ->
+                    writer.writePcmChunk(chunk)
+                    throttler.emit(progress * 0.94f)
+                }
+            )
+            writer.finish(outM4aFile)
+            throttler.emit(1f)
+        } catch (t: Throwable) {
+            writer.abort()
+            throw t
         }
     }
 

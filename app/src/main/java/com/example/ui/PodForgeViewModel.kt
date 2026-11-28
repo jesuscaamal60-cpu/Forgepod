@@ -304,9 +304,17 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
             try {
                 context.contentResolver.takePersistableUriPermission(
                     uri,
-                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
             } catch (_: Exception) {
+                try {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (_: Exception) {
+                }
             }
             libraryRepo.registerSafUri(uri)
         }
@@ -320,9 +328,17 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
         try {
             context.contentResolver.takePersistableUriPermission(
                 treeUri,
-                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             )
         } catch (_: Exception) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
         }
         viewModelScope.launch {
             _isLoading.value = true
@@ -550,8 +566,10 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
 
         viewModelScope.launch {
             _isBusySaving.value = true
-            var exportedCount = 0
+            var updatedCount = 0
             var convertedCount = 0
+            val approvalUris = mutableListOf<Uri>()
+            var legacyIntentSender: IntentSender? = null
             try {
                 val prefs = preferences.value
                 val processedArt = coverArtJpeg?.let { bytes ->
@@ -589,16 +607,38 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
                         val res = libraryRepo.writeMetadataTags(
                             song = song,
                             draft = draft,
-                            exportCopy = true,
+                            exportCopy = false,
                             organizeByArtistAlbum = prefs.organizeByArtistAlbum
                         )
-                        if (res is TagWriteResult.Success) exportedCount++
+                        when (res) {
+                            is TagWriteResult.Success -> updatedCount++
+                            is TagWriteResult.RequiresWriteApproval -> {
+                                approvalUris += song.contentUri
+                                if (legacyIntentSender == null) {
+                                    legacyIntentSender = res.intentSender
+                                }
+                            }
+                            is TagWriteResult.Error -> Unit
+                        }
                     }
                 }
+
+                if (approvalUris.isNotEmpty()) {
+                    val batchSender = libraryRepo.createBatchWriteApproval(approvalUris)
+                        ?: legacyIntentSender
+                    if (batchSender != null) {
+                        pendingRetryAction = {
+                            applyBatchMetadata(songIds, artist, album, albumArtist, year, genre, coverArtJpeg)
+                        }
+                        _events.emit(UiEvent.RequestWriteApproval(batchSender))
+                        return@launch
+                    }
+                }
+
                 clearSelection()
                 refreshLibrary()
                 val msg = buildString {
-                    if (exportedCount > 0) append("$exportedCount pista(s) exportadas con nuevas etiquetas. ")
+                    if (updatedCount > 0) append("$updatedCount pista(s) actualizadas sin duplicar. ")
                     if (convertedCount > 0) append("$convertedCount pista(s) enviadas a la cola de conversión iPod.")
                 }.trim().ifBlank { "Operación en lote completada" }
                 _events.emit(UiEvent.ShowMessage(msg))

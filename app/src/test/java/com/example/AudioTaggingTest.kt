@@ -148,4 +148,86 @@ class AudioTaggingTest {
         assertEquals("PodForge/Soda Stereo/Signos _ Remaster", organized.subFolderPath)
         assertEquals("04 - Canción_ Especial_.m4a", organized.fileName)
     }
+
+    @Test
+    fun alacMp4Writer_encodesValidAlacAtomsAndSurvivesTagging() {
+        val tempDir = java.nio.file.Files.createTempDirectory("alac_test_").toFile()
+        val outM4a = File(tempDir, "test_alac.m4a")
+        try {
+            val totalFrames = 4096 + 404 // 1 full ALAC packet + 1 partial packet
+            val pcm = ByteBuffer.allocate(totalFrames * 4).order(ByteOrder.LITTLE_ENDIAN)
+            for (f in 0 until totalFrames) {
+                val left = ((f * 17) % 30000 - 15000).toShort()
+                val right = ((f * 31) % 30000 - 15000).toShort()
+                pcm.putShort(left)
+                pcm.putShort(right)
+            }
+            val pcmBytes = pcm.array()
+
+            val writer = com.example.audio.AlacMp4Writer(sampleRateHz = 44_100, tempDir = tempDir)
+            writer.writePcmChunk(pcmBytes.copyOfRange(0, 8192))
+            writer.writePcmChunk(pcmBytes.copyOfRange(8192, pcmBytes.size))
+            writer.finish(outM4a)
+
+            assertTrue(outM4a.exists() && outM4a.length() > 18_000)
+
+            // Tag with Mp4AtomTagger (inserts udta + cover art, shifts stco offsets)
+            val draft = SongMetadataDraft(
+                title = "Prueba ALAC",
+                artist = "Café Tacvba",
+                album = "Sin Pérdida",
+                albumArtist = "Café Tacvba",
+                trackNumber = "2/10",
+                year = "2026",
+                genre = "Rock",
+                coverArtJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
+            )
+            Mp4AtomTagger.writeTagsToM4a(outM4a, draft)
+
+            val m4aBytes = outM4a.readBytes()
+            val latin1 = String(m4aBytes, StandardCharsets.ISO_8859_1)
+            assertTrue(latin1.startsWith("\u0000\u0000\u0000\u001cftypM4A ") || latin1.contains("ftypM4A "))
+            assertTrue(latin1.contains("alac"))
+            assertTrue(latin1.contains("covr"))
+            assertTrue(latin1.contains("Prueba ALAC"))
+
+            // Verify stco has 2 chunk offsets and first chunk offset starts with ALAC ID_CPE + escapeFlag=1
+            val stcoPos = latin1.indexOf("stco") - 4
+            assertTrue(stcoPos > 0)
+            val entryCount = ByteBuffer.wrap(m4aBytes, stcoPos + 12, 4).order(ByteOrder.BIG_ENDIAN).int
+            assertEquals(2, entryCount)
+
+            val firstPacketOffset = ByteBuffer.wrap(m4aBytes, stcoPos + 16, 4).order(ByteOrder.BIG_ENDIAN).int
+            val secondPacketOffset = ByteBuffer.wrap(m4aBytes, stcoPos + 20, 4).order(ByteOrder.BIG_ENDIAN).int
+            assertTrue(firstPacketOffset > stcoPos)
+            assertEquals(16_388, secondPacketOffset - firstPacketOffset)
+
+            // Decode first 2 samples of packet 0 directly from ALAC bitstream:
+            // Bit layout: tag(3)=001, inst(4)=0000, unused(12)=0, hasSize(1)=0, shift(2)=0, isNotCompressed(1)=1 -> 23 bits
+            var bitCursor = firstPacketOffset * 8
+            fun readBits(count: Int): Int {
+                var acc = 0
+                for (k in 0 until count) {
+                    val b = m4aBytes[bitCursor ushr 3].toInt() and 0xFF
+                    val bit = (b ushr (7 - (bitCursor and 7))) and 1
+                    acc = (acc shl 1) or bit
+                    bitCursor++
+                }
+                return acc
+            }
+            assertEquals(1, readBits(3)) // ID_CPE
+            assertEquals(0, readBits(4)) // instance
+            assertEquals(0, readBits(12)) // unused
+            assertEquals(0, readBits(1)) // hasSize = 0 (4096 frames)
+            assertEquals(0, readBits(2)) // bytesShifted = 0
+            assertEquals(1, readBits(1)) // isNotCompressed = 1
+
+            val decodedL0 = readBits(16).toShort()
+            val decodedR0 = readBits(16).toShort()
+            assertEquals((-15000).toShort(), decodedL0)
+            assertEquals((-15000).toShort(), decodedR0)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

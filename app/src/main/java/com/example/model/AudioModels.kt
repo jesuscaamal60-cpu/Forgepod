@@ -17,7 +17,7 @@ enum class IPodModel(
 ) {
     CLASSIC_5G_7G(
         displayName = "iPod Classic / Video (5G–7G)",
-        subtitle = "AAC/M4A hasta 320 kbps · MP3 · AIFF · WAV · 44.1/48 kHz",
+        subtitle = "AAC/ALAC (.m4a) · MP3 · AIFF · WAV · 44.1/48 kHz",
         maxSampleRateHz = 48_000,
         recommendedBitrateBps = 320_000,
         supportsAlacAndAiff = true
@@ -68,6 +68,14 @@ enum class OutputAudioFormat(
         mimeType = "audio/mp4",
         bitrateBps = 256_000,
         description = "Estándar iTunes Plus: audio transparente y menor tamaño para más canciones."
+    ),
+    ALAC_LOSSLESS(
+        displayName = "ALAC (.m4a) · Sin pérdida (Apple Lossless)",
+        shortLabel = "M4A ALAC",
+        extension = "m4a",
+        mimeType = "audio/mp4",
+        bitrateBps = 1_411_200,
+        description = "Apple Lossless sin pérdida en .m4a compatible con iPod Classic/Nano/Touch, etiquetas MP4 y carátula."
     ),
     AIFF_LOSSLESS(
         displayName = "AIFF (.aiff) · Sin pérdida",

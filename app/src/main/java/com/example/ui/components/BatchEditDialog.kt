@@ -99,7 +99,7 @@ fun BatchEditDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "Deja vacío cualquier campo que no quieras modificar. Se exportará con carátula optimizada para iPod.",
+                    text = "Deja vacío cualquier campo que no quieras modificar. Se actualizará con carátula optimizada para iPod sin duplicar archivos.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

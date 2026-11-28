@@ -227,13 +227,19 @@ class MusicLibraryRepository(private val context: Context) {
             // Permission not granted yet; SAF imported files can still be loaded below
         }
 
-        // 2. Include SAF-imported URIs
+        // 2. Include SAF-imported URIs (skipping duplicates already indexed by MediaStore)
+        val mediaStoreSignatures = result
+            .filter { it.sizeBytes > 0L }
+            .map { "${it.displayName.lowercase()}||${it.sizeBytes}" }
+            .toHashSet()
         val iterator = safImportedUris.iterator()
         while (iterator.hasNext()) {
             val uri = iterator.next()
             if (seenUris.contains(uri.toString())) continue
             val safItem = loadSafSong(uri, model)
             if (safItem != null) {
+                val dupKey = "${safItem.displayName.lowercase()}||${safItem.sizeBytes}"
+                if (safItem.sizeBytes > 0L && dupKey in mediaStoreSignatures) continue
                 result += safItem
             } else {
                 iterator.remove()
@@ -330,15 +336,9 @@ class MusicLibraryRepository(private val context: Context) {
                 }
             }
 
-            if (exportCopy || song.isSafImported) {
+            if (exportCopy) {
                 val targetExt = ext.ifBlank { fmt.lowercase() }
-                val mime = when (targetExt) {
-                    "mp3" -> "audio/mpeg"
-                    "m4a", "mp4" -> "audio/mp4"
-                    "aiff", "aif" -> "audio/aiff"
-                    "wav" -> "audio/wav"
-                    else -> song.mimeType.ifBlank { "audio/mp4" }
-                }
+                val mime = resolveAudioMime(targetExt, song.mimeType)
                 val dest = buildOrganizedDestination(draft, targetExt, organizeByArtistAlbum)
                 val (outUri, _) = publishFileToMusicPodForge(
                     sourceFile = tempFile,
@@ -351,16 +351,36 @@ class MusicLibraryRepository(private val context: Context) {
                 return@withContext TagWriteResult.Success(outUri, exportedCopy = true)
             }
 
-            // Attempt in-place overwrite on MediaStore URI
+            // Attempt in-place overwrite on MediaStore or writable SAF URI (prevents duplicating in the folder)
             try {
-                context.contentResolver.openOutputStream(song.contentUri, "wt")?.use { out ->
+                val outStream = try {
+                    context.contentResolver.openOutputStream(song.contentUri, "wt")
+                } catch (_: Exception) {
+                    context.contentResolver.openOutputStream(song.contentUri, "w")
+                }
+                outStream?.use { out ->
                     tempFile.inputStream().use { it.copyTo(out) }
                 } ?: return@withContext TagWriteResult.Error("No se pudo abrir el archivo para escritura.")
 
-                updateMediaStoreRow(song.contentUri, draft)
+                if (!song.isSafImported) {
+                    updateMediaStoreRow(song.contentUri, draft)
+                }
                 TagWriteResult.Success(song.contentUri, exportedCopy = false)
             } catch (sec: SecurityException) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (song.isSafImported) {
+                    val targetExt = ext.ifBlank { fmt.lowercase() }
+                    val mime = resolveAudioMime(targetExt, song.mimeType)
+                    val dest = buildOrganizedDestination(draft, targetExt, organizeByArtistAlbum)
+                    val (outUri, _) = publishFileToMusicPodForge(
+                        sourceFile = tempFile,
+                        subFolderPath = dest.subFolderPath,
+                        desiredFileName = dest.fileName,
+                        mimeType = mime,
+                        draft = draft,
+                        durationMs = song.durationMs
+                    )
+                    TagWriteResult.Success(outUri, exportedCopy = true)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     val pi = MediaStore.createWriteRequest(
                         context.contentResolver,
                         listOf(song.contentUri)
@@ -371,7 +391,7 @@ class MusicLibraryRepository(private val context: Context) {
                 ) {
                     TagWriteResult.RequiresWriteApproval(sec.userAction.actionIntent.intentSender)
                 } else {
-                    TagWriteResult.Error("Sin permiso para sobrescribir. Usa 'Exportar copia en PodForge'.")
+                    TagWriteResult.Error("Sin permiso para sobrescribir. Usa 'Copia PodForge'.")
                 }
             }
         } catch (e: Exception) {
@@ -379,6 +399,19 @@ class MusicLibraryRepository(private val context: Context) {
         } finally {
             tempFile.delete()
         }
+    }
+
+    fun createBatchWriteApproval(uris: List<Uri>): IntentSender? {
+        if (uris.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return MediaStore.createWriteRequest(context.contentResolver, uris).intentSender
+    }
+
+    private fun resolveAudioMime(ext: String, fallbackMime: String): String = when (ext.lowercase()) {
+        "mp3" -> "audio/mpeg"
+        "m4a", "mp4" -> "audio/mp4"
+        "aiff", "aif" -> "audio/aiff"
+        "wav" -> "audio/wav"
+        else -> fallbackMime.ifBlank { "audio/mp4" }
     }
 
     private fun updateMediaStoreRow(uri: Uri, draft: SongMetadataDraft) {
@@ -430,10 +463,49 @@ class MusicLibraryRepository(private val context: Context) {
     ): Pair<Uri, String> {
         val displayRelativePath = "$subFolderPath/$desiredFileName"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val relativeDirWithSlash = "${Environment.DIRECTORY_MUSIC}/$subFolderPath/"
+            val relativeDirNoSlash = "${Environment.DIRECTORY_MUSIC}/$subFolderPath"
+
+            // Check if a file with this exact path + filename already exists in MediaStore
+            // so we overwrite/update it in-place instead of creating "Track (1).m4a" duplicates.
+            val existingUri = findExistingMediaStoreEntry(
+                collection = collection,
+                desiredFileName = desiredFileName,
+                relativeDirWithSlash = relativeDirWithSlash,
+                relativeDirNoSlash = relativeDirNoSlash
+            )
+            if (existingUri != null) {
+                val overwritten = try {
+                    context.contentResolver.openOutputStream(existingUri, "wt")?.use { out ->
+                        sourceFile.inputStream().use { it.copyTo(out) }
+                    } != null
+                } catch (_: SecurityException) {
+                    false
+                } catch (_: Exception) {
+                    false
+                }
+                if (overwritten) {
+                    val updateValues = ContentValues().apply {
+                        put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                        put(MediaStore.Audio.Media.TITLE, draft.title.trim())
+                        put(MediaStore.Audio.Media.ARTIST, draft.artist.trim())
+                        put(MediaStore.Audio.Media.ALBUM, draft.album.trim())
+                        if (durationMs > 0) put(MediaStore.Audio.Media.DURATION, durationMs)
+                        put(MediaStore.Audio.Media.IS_PENDING, 0)
+                    }
+                    runCatching { context.contentResolver.update(existingUri, updateValues, null, null) }
+                    return existingUri to displayRelativePath
+                } else {
+                    // Attempt removing stale entry if permitted so the new insert keeps the exact name
+                    runCatching { context.contentResolver.delete(existingUri, null, null) }
+                }
+            }
+
             val values = ContentValues().apply {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, desiredFileName)
                 put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
-                put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/$subFolderPath")
+                put(MediaStore.Audio.Media.RELATIVE_PATH, relativeDirNoSlash)
                 put(MediaStore.Audio.Media.IS_MUSIC, 1)
                 put(MediaStore.Audio.Media.TITLE, draft.title.trim())
                 put(MediaStore.Audio.Media.ARTIST, draft.artist.trim())
@@ -441,7 +513,6 @@ class MusicLibraryRepository(private val context: Context) {
                 if (durationMs > 0) put(MediaStore.Audio.Media.DURATION, durationMs)
                 put(MediaStore.Audio.Media.IS_PENDING, 1)
             }
-            val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             val uri = context.contentResolver.insert(collection, values)
                 ?: throw IllegalStateException("No se pudo crear el archivo en Music/$subFolderPath.")
             context.contentResolver.openOutputStream(uri)?.use { out ->
@@ -457,7 +528,7 @@ class MusicLibraryRepository(private val context: Context) {
             @Suppress("DEPRECATION")
             val musicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
             val targetDir = File(musicDir, subFolderPath).apply { mkdirs() }
-            val destFile = resolveUniqueFile(targetDir, desiredFileName)
+            val destFile = File(targetDir, desiredFileName)
             sourceFile.copyTo(destFile, overwrite = true)
             MediaScannerConnection.scanFile(
                 context,
@@ -469,16 +540,33 @@ class MusicLibraryRepository(private val context: Context) {
         }
     }
 
-    private fun resolveUniqueFile(dir: File, fileName: String): File {
-        val candidate = File(dir, fileName)
-        if (!candidate.exists()) return candidate
-        val base = fileName.substringBeforeLast('.')
-        val ext = fileName.substringAfterLast('.', "")
-        var index = 1
-        while (true) {
-            val next = File(dir, if (ext.isNotEmpty()) "$base ($index).$ext" else "$base ($index)")
-            if (!next.exists()) return next
-            index++
+    private fun findExistingMediaStoreEntry(
+        collection: Uri,
+        desiredFileName: String,
+        relativeDirWithSlash: String,
+        relativeDirNoSlash: String
+    ): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val selection = "${MediaStore.Audio.Media.DISPLAY_NAME} = ? AND (" +
+            "${MediaStore.Audio.Media.RELATIVE_PATH} = ? OR ${MediaStore.Audio.Media.RELATIVE_PATH} = ?)"
+        val args = arrayOf(desiredFileName, relativeDirWithSlash, relativeDirNoSlash)
+        return try {
+            context.contentResolver.query(
+                collection,
+                arrayOf(MediaStore.Audio.Media._ID),
+                selection,
+                args,
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    val id = c.getLong(c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID))
+                    ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+                } else {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 

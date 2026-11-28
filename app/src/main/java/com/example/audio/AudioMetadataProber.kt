@@ -124,7 +124,18 @@ object AudioMetadataProber {
         }
 
         val artDims = ArtworkProcessor.inspectDimensions(embeddedArt)
-        val formatLabel = resolveFormatLabel(codecMime, fallbackMime, displayName)
+        val resolvedMime = if (
+            displayName.endsWith(".m4a", ignoreCase = true) &&
+            !codecMime.contains("alac", ignoreCase = true) &&
+            !codecMime.contains("mp4a", ignoreCase = true) &&
+            !codecMime.contains("aac", ignoreCase = true) &&
+            containsAlacBoxSignature(context, uri)
+        ) {
+            "audio/alac"
+        } else {
+            codecMime
+        }
+        val formatLabel = resolveFormatLabel(resolvedMime, fallbackMime, displayName)
 
         return ProbedSpecs(
             title = title,
@@ -135,7 +146,7 @@ object AudioMetadataProber {
             year = year,
             genre = genre,
             durationMs = durationMs,
-            codecMime = codecMime,
+            codecMime = resolvedMime,
             formatLabel = formatLabel,
             sampleRateHz = sampleRateHz,
             bitrateKbps = bitrateKbps,
@@ -235,5 +246,28 @@ object AudioMetadataProber {
         }
 
         return status to reasons
+    }
+
+    private fun containsAlacBoxSignature(context: Context, uri: Uri): Boolean {
+        return try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val header = ByteArray(32 * 1024)
+                val read = input.read(header)
+                if (read <= 8) return false
+                val marker = byteArrayOf('a'.code.toByte(), 'l'.code.toByte(), 'a'.code.toByte(), 'c'.code.toByte())
+                for (i in 0..(read - 4)) {
+                    if (header[i] == marker[0] &&
+                        header[i + 1] == marker[1] &&
+                        header[i + 2] == marker[2] &&
+                        header[i + 3] == marker[3]
+                    ) {
+                        return true
+                    }
+                }
+                false
+            } ?: false
+        } catch (_: Exception) {
+            false
+        }
     }
 }
