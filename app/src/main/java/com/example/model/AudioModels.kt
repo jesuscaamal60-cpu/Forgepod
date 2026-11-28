@@ -221,6 +221,9 @@ data class SongItem(
         }
         return "$cleanTitle||$cleanArtist"
     }
+
+    val artworkCacheKey: String
+        get() = "${contentUri}_${sizeBytes}_${artWidthPx}_${artHeightPx}"
 }
 
 data class ArtistGroup(
@@ -228,6 +231,7 @@ data class ArtistGroup(
     val songCount: Int,
     val albumCount: Int,
     val artworkUri: Uri?,
+    val artworkCacheKey: String = "",
     val incompatibleCount: Int
 )
 
@@ -236,6 +240,9 @@ data class AlbumGroup(
     val artist: String,
     val songCount: Int,
     val artworkUri: Uri?,
+    val artworkCacheKey: String = "",
+    val year: String = "",
+    val genre: String = "",
     val songIds: List<Long>,
     val incompatibleCount: Int
 )

@@ -132,6 +132,7 @@ fun LibraryScreen(
     onTogglePlaySong: (SongItem) -> Unit,
     onProcessCoverUri: suspend (android.net.Uri) -> ByteArray?,
     onLoadSelectionOwnArtwork: suspend (Set<Long>) -> ByteArray?,
+    onExtractSelectionYearGenre: (Set<Long>) -> Pair<String, String>,
     onApplyBatchMetadata: (
         songIds: Set<Long>,
         artist: String?,
@@ -637,18 +638,28 @@ fun LibraryScreen(
     }
 
     if (showBatchEditDialog) {
+        val dialogSongIds = remember(state.selectedSongIds, batchDialogAlbumHint) {
+            if (state.selectedSongIds.isNotEmpty()) state.selectedSongIds
+            else batchDialogAlbumHint?.songIds?.toSet().orEmpty()
+        }
         val selectedNeedsConv = state.visibleSongs.count {
-            it.id in state.selectedSongIds && it.needsConversion
+            it.id in dialogSongIds && it.needsConversion
+        }
+        val (selYear, selGenre) = remember(dialogSongIds, batchDialogAlbumHint) {
+            onExtractSelectionYearGenre(dialogSongIds)
         }
         BatchEditDialog(
-            selectedCount = state.selectedSongIds.size,
+            selectedCount = dialogSongIds.size,
             needsConversionCount = selectedNeedsConv,
             defaultOutputFormat = preferences.defaultOutputFormat,
             initialArtist = batchDialogAlbumHint?.artist ?: "",
             initialAlbum = batchDialogAlbumHint?.name ?: "",
             initialAlbumArtist = batchDialogAlbumHint?.artist ?: "",
+            initialYear = batchDialogAlbumHint?.year?.takeIf { it.isNotBlank() } ?: selYear,
+            initialGenre = batchDialogAlbumHint?.genre?.takeIf { it.isNotBlank() } ?: selGenre,
             onProcessCoverUri = onProcessCoverUri,
-            onLoadAlbumCoverFromSelection = { onLoadSelectionOwnArtwork(state.selectedSongIds) },
+            onLoadAlbumCoverFromSelection = { onLoadSelectionOwnArtwork(dialogSongIds) },
+            onLoadYearGenreFromSelection = { onExtractSelectionYearGenre(dialogSongIds) },
             onDismiss = {
                 showBatchEditDialog = false
                 batchDialogAlbumHint = null
@@ -657,7 +668,7 @@ fun LibraryScreen(
                 showBatchEditDialog = false
                 batchDialogAlbumHint = null
                 onApplyBatchMetadata(
-                    state.selectedSongIds,
+                    dialogSongIds,
                     artist,
                     album,
                     albumArtist,
@@ -887,7 +898,8 @@ private fun SongRowCard(
                     artworkUri = song.albumArtUri,
                     contentDescription = song.album,
                     size = 58.dp,
-                    cornerRadius = 10.dp
+                    cornerRadius = 10.dp,
+                    cacheKey = song.artworkCacheKey
                 )
                 if (isSelected) {
                     Box(
@@ -915,8 +927,15 @@ private fun SongRowCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                val subtitle = buildString {
+                    append(song.artist)
+                    append(" · ")
+                    append(song.album)
+                    if (song.year.isNotBlank()) append(" · ${song.year}")
+                    if (song.genre.isNotBlank()) append(" · ${song.genre}")
+                }
                 Text(
-                    text = "${song.artist} · ${song.album}",
+                    text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -1040,7 +1059,8 @@ private fun ArtistRowCard(
                         artworkUri = group.artworkUri,
                         contentDescription = group.name,
                         size = 52.dp,
-                        cornerRadius = 26.dp
+                        cornerRadius = 26.dp,
+                        cacheKey = group.artworkCacheKey
                     )
                 } else {
                     Icon(
@@ -1104,9 +1124,9 @@ private fun AlbumGridCard(
                 AlbumArtThumbnail(
                     artworkUri = album.artworkUri,
                     contentDescription = album.name,
-                    size = 148.dp,
                     cornerRadius = 12.dp,
-                    modifier = Modifier.fillMaxWidth()
+                    cacheKey = album.artworkCacheKey,
+                    fillWidth = true
                 )
                 FilledTonalIconButton(
                     onClick = onEditAlbum,
@@ -1136,6 +1156,19 @@ private fun AlbumGridCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            val albumMeta = listOfNotNull(
+                album.year.takeIf { it.isNotBlank() },
+                album.genre.takeIf { it.isNotBlank() }
+            ).joinToString(" · ")
+            if (albumMeta.isNotEmpty()) {
+                Text(
+                    text = albumMeta,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Spacer(Modifier.height(4.dp))
             Text(
                 text = "${album.songCount} pista(s)",

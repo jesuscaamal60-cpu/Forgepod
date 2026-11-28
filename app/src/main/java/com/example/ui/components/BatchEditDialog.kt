@@ -58,8 +58,11 @@ fun BatchEditDialog(
     initialArtist: String = "",
     initialAlbum: String = "",
     initialAlbumArtist: String = "",
+    initialYear: String = "",
+    initialGenre: String = "",
     onProcessCoverUri: suspend (android.net.Uri) -> ByteArray?,
     onLoadAlbumCoverFromSelection: (suspend () -> ByteArray?)? = null,
+    onLoadYearGenreFromSelection: (() -> Pair<String, String>)? = null,
     onDismiss: () -> Unit,
     onApply: (
         artist: String?,
@@ -75,10 +78,11 @@ fun BatchEditDialog(
     var artist by remember { mutableStateOf(initialArtist) }
     var album by remember { mutableStateOf(initialAlbum) }
     var albumArtist by remember { mutableStateOf(initialAlbumArtist) }
-    var year by remember { mutableStateOf("") }
-    var genre by remember { mutableStateOf("") }
+    var year by remember { mutableStateOf(initialYear) }
+    var genre by remember { mutableStateOf(initialGenre) }
     var coverBytes by remember { mutableStateOf<ByteArray?>(null) }
     var coverStatusMsg by remember { mutableStateOf<String?>(null) }
+    var yearGenreStatusMsg by remember { mutableStateOf<String?>(null) }
     var selectedFormat by remember(defaultOutputFormat) { mutableStateOf(defaultOutputFormat) }
 
     val photoPicker = rememberLauncherForActivityResult(
@@ -171,6 +175,11 @@ fun BatchEditDialog(
                                         } else {
                                             coverStatusMsg = "No hay imagen guardada en la selección."
                                         }
+                                        if (onLoadYearGenreFromSelection != null && (year.isBlank() || genre.isBlank())) {
+                                            val (songYear, songGenre) = onLoadYearGenreFromSelection()
+                                            if (year.isBlank() && songYear.isNotBlank()) year = songYear
+                                            if (genre.isBlank() && songGenre.isNotBlank()) genre = songGenre
+                                        }
                                     }
                                 },
                                 modifier = Modifier
@@ -238,6 +247,42 @@ fun BatchEditDialog(
                             .weight(1.4f)
                             .testTag("batch_genre_input")
                     )
+                }
+
+                if (onLoadYearGenreFromSelection != null) {
+                    OutlinedButton(
+                        onClick = {
+                            val (songYear, songGenre) = onLoadYearGenreFromSelection()
+                            var updated = false
+                            if (songYear.isNotBlank()) {
+                                year = songYear
+                                updated = true
+                            }
+                            if (songGenre.isNotBlank()) {
+                                genre = songGenre
+                                updated = true
+                            }
+                            yearGenreStatusMsg = if (updated) {
+                                "Año y género tomados de la canción."
+                            } else {
+                                "Las canciones seleccionadas no tienen año ni género guardado."
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("batch_pick_song_year_genre_button")
+                    ) {
+                        Icon(Icons.Filled.Album, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Año y género de la canción")
+                    }
+                    yearGenreStatusMsg?.let { msg ->
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
 
                 if (needsConversionCount > 0) {

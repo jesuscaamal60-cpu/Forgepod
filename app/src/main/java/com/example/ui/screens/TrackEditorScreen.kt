@@ -387,7 +387,8 @@ fun TrackEditorScreen(
                                             artworkUri = song.albumArtUri,
                                             contentDescription = stringResource(R.string.cd_album_art),
                                             size = 116.dp,
-                                            cornerRadius = 14.dp
+                                            cornerRadius = 14.dp,
+                                            cacheKey = song.artworkCacheKey
                                         )
                                     }
                                     else -> {

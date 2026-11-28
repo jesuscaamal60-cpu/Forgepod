@@ -1,6 +1,13 @@
 package com.example.ui.components
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.drawable.BitmapDrawable
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
+import android.util.Size
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -13,6 +20,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -45,6 +53,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,8 +69,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import coil.ImageLoader
 import coil.compose.SubcomposeAsyncImage
+import coil.decode.DataSource
+import coil.fetch.DrawableResult
+import coil.fetch.FetchResult
+import coil.fetch.Fetcher
 import coil.request.ImageRequest
+import coil.request.Options
 import com.example.R
 import com.example.data.PlaybackState
 import com.example.model.BatchConversionStats
@@ -77,29 +92,161 @@ import com.example.ui.theme.WarnAmberLightBg
 import com.example.ui.theme.WarnAmberLightInk
 import java.util.Locale
 
+object PodForgeImageLoader {
+    @Volatile
+    private var instance: ImageLoader? = null
+
+    fun get(context: Context): ImageLoader {
+        return instance ?: synchronized(this) {
+            instance ?: ImageLoader.Builder(context.applicationContext)
+                .components {
+                    add(AudioArtworkFetcher.Factory(context.applicationContext))
+                }
+                .crossfade(true)
+                .build()
+                .also { instance = it }
+        }
+    }
+}
+
+private class AudioArtworkFetcher(
+    private val context: Context,
+    private val uri: Uri
+) : Fetcher {
+
+    override suspend fun fetch(): FetchResult? {
+        val uriStr = uri.toString().lowercase(Locale.US)
+        if (uriStr.contains("/albumart")) {
+            val streamBmp = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    decodeSampledBitmap(input.readBytes(), 512)
+                }
+            }.getOrNull()
+            if (streamBmp != null) {
+                return DrawableResult(
+                    drawable = BitmapDrawable(context.resources, streamBmp),
+                    isSampled = true,
+                    dataSource = DataSource.DISK
+                )
+            }
+        }
+
+        val retriever = MediaMetadataRetriever()
+        val embeddedBmp = try {
+            retriever.setDataSource(context, uri)
+            val artBytes = retriever.embeddedPicture
+            if (artBytes != null && artBytes.isNotEmpty()) {
+                decodeSampledBitmap(artBytes, 512)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+
+        if (embeddedBmp != null) {
+            return DrawableResult(
+                drawable = BitmapDrawable(context.resources, embeddedBmp),
+                isSampled = true,
+                dataSource = DataSource.DISK
+            )
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val thumb = runCatching {
+                context.contentResolver.loadThumbnail(uri, Size(512, 512), null)
+            }.getOrNull()
+            if (thumb != null) {
+                return DrawableResult(
+                    drawable = BitmapDrawable(context.resources, thumb),
+                    isSampled = true,
+                    dataSource = DataSource.DISK
+                )
+            }
+        }
+
+        return null
+    }
+
+    private fun decodeSampledBitmap(bytes: ByteArray, maxPx: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > maxPx * 2 || bounds.outHeight / sampleSize > maxPx * 2) {
+            sampleSize *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
+    class Factory(private val context: Context) : Fetcher.Factory<Uri> {
+        override fun create(data: Uri, options: Options, imageLoader: ImageLoader): Fetcher? {
+            val str = data.toString().lowercase(Locale.US)
+            val isAudioOrAlbumArtUri = str.contains("/audio/media") ||
+                str.contains("/audio/albumart") ||
+                str.contains("/document/") ||
+                data.scheme == "file" ||
+                str.endsWith(".mp3") || str.endsWith(".m4a") || str.endsWith(".flac") ||
+                str.endsWith(".ogg") || str.endsWith(".opus") || str.endsWith(".wav") ||
+                str.endsWith(".aiff") || str.endsWith(".aif") ||
+                (data.scheme == "content" && context.contentResolver.getType(data)?.startsWith("audio/") == true)
+            return if (isAudioOrAlbumArtUri) AudioArtworkFetcher(context, data) else null
+        }
+    }
+}
+
 @Composable
 fun AlbumArtThumbnail(
     artworkUri: Uri?,
     contentDescription: String?,
     size: Dp = 56.dp,
     cornerRadius: Dp = 10.dp,
+    cacheKey: String? = null,
+    fillWidth: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val imageLoader = remember(context) { PodForgeImageLoader.get(context) }
     val shape = RoundedCornerShape(cornerRadius)
-    Box(
-        modifier = modifier
+    val boxModifier = if (fillWidth) {
+        modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+    } else {
+        modifier
             .size(size)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape),
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+    }
+    Box(
+        modifier = boxModifier,
         contentAlignment = Alignment.Center
     ) {
         if (artworkUri != null) {
-            SubcomposeAsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
+            val request = remember(artworkUri, cacheKey) {
+                ImageRequest.Builder(context)
                     .data(artworkUri)
+                    .apply {
+                        if (!cacheKey.isNullOrBlank()) {
+                            memoryCacheKey(cacheKey)
+                        }
+                    }
                     .crossfade(true)
-                    .build(),
+                    .build()
+            }
+            SubcomposeAsyncImage(
+                model = request,
+                imageLoader = imageLoader,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),

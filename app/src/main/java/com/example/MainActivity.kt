@@ -340,6 +340,7 @@ fun PodForgeApp(vm: PodForgeViewModel = viewModel()) {
                                     onTogglePlaySong = vm::togglePlay,
                                     onProcessCoverUri = vm::processCoverImageUri,
                                     onLoadSelectionOwnArtwork = vm::loadSelectionOwnArtworkBytes,
+                                    onExtractSelectionYearGenre = vm::extractYearGenreFromSelection,
                                     onApplyBatchMetadata = vm::applyBatchMetadata,
                                     onEnqueueBatchOptimize = { songs, format, sampleRate ->
                                         vm.enqueueBatchOptimization(songs, format, sampleRate)

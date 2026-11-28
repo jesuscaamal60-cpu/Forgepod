@@ -220,11 +220,14 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
         val artists = searched
             .groupBy { it.artist }
             .map { (artistName, list) ->
+                val artSong = list.firstOrNull { it.hasEmbeddedArt && it.albumArtUri != null }
+                    ?: list.firstOrNull { it.albumArtUri != null }
                 ArtistGroup(
                     name = artistName,
                     songCount = list.size,
                     albumCount = list.map { it.album }.distinct().size,
-                    artworkUri = list.firstOrNull { it.albumArtUri != null }?.albumArtUri,
+                    artworkUri = artSong?.albumArtUri,
+                    artworkCacheKey = artSong?.artworkCacheKey.orEmpty(),
                     incompatibleCount = list.count { it.isPendingOrMissingInfo }
                 )
             }
@@ -233,11 +236,30 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
         val albums = searched
             .groupBy { it.album to (it.albumArtist.ifBlank { it.artist }) }
             .map { (key, list) ->
+                val artSong = list.firstOrNull { it.hasEmbeddedArt && it.albumArtUri != null }
+                    ?: list.firstOrNull { it.albumArtUri != null }
+                val albumYear = list
+                    .mapNotNull { it.year.trim().takeIf { y -> y.isNotBlank() } }
+                    .groupingBy { it }
+                    .eachCount()
+                    .maxByOrNull { it.value }
+                    ?.key
+                    .orEmpty()
+                val albumGenre = list
+                    .mapNotNull { it.genre.trim().takeIf { g -> g.isNotBlank() } }
+                    .groupingBy { it }
+                    .eachCount()
+                    .maxByOrNull { it.value }
+                    ?.key
+                    .orEmpty()
                 AlbumGroup(
                     name = key.first,
                     artist = key.second,
                     songCount = list.size,
-                    artworkUri = list.firstOrNull { it.albumArtUri != null }?.albumArtUri,
+                    artworkUri = artSong?.albumArtUri,
+                    artworkCacheKey = artSong?.artworkCacheKey.orEmpty(),
+                    year = albumYear,
+                    genre = albumGenre,
                     songIds = list.map { it.id },
                     incompatibleCount = list.count { it.isPendingOrMissingInfo }
                 )
@@ -504,6 +526,42 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
             loadSongOwnArtworkBytes(song)?.let { return@withContext it }
         }
         null
+    }
+
+    fun extractYearGenreFromSelection(songIds: Set<Long>): Pair<String, String> {
+        val all = _allSongs.value
+        val selected = all.filter { it.id in songIds }
+        if (selected.isEmpty()) return "" to ""
+        val directYear = selected
+            .mapNotNull { it.year.trim().takeIf { y -> y.isNotBlank() } }
+            .groupingBy { it }
+            .eachCount()
+            .maxByOrNull { it.value }
+            ?.key
+        val directGenre = selected
+            .mapNotNull { it.genre.trim().takeIf { g -> g.isNotBlank() } }
+            .groupingBy { it }
+            .eachCount()
+            .maxByOrNull { it.value }
+            ?.key
+        if (directYear != null && directGenre != null) {
+            return directYear to directGenre
+        }
+        val albumNames = selected.mapNotNull {
+            it.album.trim().takeIf { a -> a.isNotBlank() && !a.equals("Álbum desconocido", ignoreCase = true) }
+        }.toSet()
+        val siblings = if (albumNames.isNotEmpty()) {
+            all.filter { s -> albumNames.any { a -> s.album.equals(a, ignoreCase = true) } }
+        } else {
+            emptyList()
+        }
+        val resolvedYear = directYear
+            ?: siblings.firstNotNullOfOrNull { it.year.trim().takeIf { y -> y.isNotBlank() } }
+            ?: ""
+        val resolvedGenre = directGenre
+            ?: siblings.firstNotNullOfOrNull { it.genre.trim().takeIf { g -> g.isNotBlank() } }
+            ?: ""
+        return resolvedYear to resolvedGenre
     }
 
     suspend fun processCoverImageUri(uri: Uri): ByteArray? = withContext(Dispatchers.IO) {
