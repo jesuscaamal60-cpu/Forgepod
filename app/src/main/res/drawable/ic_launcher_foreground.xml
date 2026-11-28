@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer click-wheel / vinyl ring inside 66dp safe zone (center 54,54 radius 28 -> 26..82) -->
+    <path
+        android:fillColor="#F4F6FA"
+        android:fillType="evenOdd"
+        android:pathData="M54,26 A28,28 0 1,1 53.99,26 Z M54,41 A13,13 0 1,0 54.01,41 Z" />
+    <!-- Subtle inner dial notch -->
+    <path
+        android:fillColor="#FF6B2B"
+        android:pathData="M54,44 A10,10 0 1,1 53.99,44 Z" />
+    <!-- Crisp inner center dot -->
+    <path
+        android:fillColor="#181B22"
+        android:pathData="M54,50 A4,4 0 1,1 53.99,50 Z" />
+    <!-- Hi-fi top/bottom/left/right wheel indicators -->
+    <path
+        android:fillColor="#282D3A"
+        android:pathData="M52,30 h4 v3 h-4 z M52,75 h4 v3 h-4 z M30,52 h3 v4 h-3 z M75,52 h3 v4 h-3 z" />
+</vector>

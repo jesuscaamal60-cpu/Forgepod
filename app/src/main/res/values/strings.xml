@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">PodForge</string>
+    <string name="tab_library">Biblioteca</string>
+    <string name="tab_queue">Conversión</string>
+    <string name="tab_ipod">Perfil iPod</string>
+    <string name="cd_album_art">Carátula del álbum</string>
+    <string name="cd_play_pause">Reproducir o pausar</string>
+    <string name="cd_back">Volver</string>
+    <string name="cd_edit_track">Editar pista</string>
+    <string name="cd_import_audio">Importar archivos de audio</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "PodForge",
+  "description": "Organizador de biblioteca musical, editor de metadatos, carátulas y conversor de audio de alta calidad compatible con iPod.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

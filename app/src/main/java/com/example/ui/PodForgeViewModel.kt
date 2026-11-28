@@ -1,0 +1,844 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.IntentSender
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.audio.AudioMetadataProber
+import com.example.audio.AudioTranscoder
+import com.example.audio.ArtworkProcessor
+import com.example.data.AudioPreviewPlayer
+import com.example.data.MusicLibraryRepository
+import com.example.data.PlaybackState
+import com.example.data.PreferencesRepository
+import com.example.data.TagWriteResult
+import com.example.model.AlbumGroup
+import com.example.model.ArtistGroup
+import com.example.model.ArtworkResolution
+import com.example.model.CompatibilityStatus
+import com.example.model.ConversionJob
+import com.example.model.IPodModel
+import com.example.model.IPodPreferences
+import com.example.model.JobStatus
+import com.example.model.LibrarySortOption
+import com.example.model.LibraryViewMode
+import com.example.model.OutputAudioFormat
+import com.example.model.SongItem
+import com.example.model.SongMetadataDraft
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import android.os.SystemClock
+import com.example.model.BatchConversionStats
+import com.example.model.FolderScanSummary
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+sealed interface UiEvent {
+    data class ShowMessage(val message: String) : UiEvent
+    data class RequestWriteApproval(val intentSender: IntentSender) : UiEvent
+    data object MetadataSaved : UiEvent
+}
+
+data class LibraryUiState(
+    val isLoading: Boolean = false,
+    val hasAudioPermission: Boolean = false,
+    val allSongs: List<SongItem> = emptyList(),
+    val filteredSongs: List<SongItem> = emptyList(),
+    val artists: List<ArtistGroup> = emptyList(),
+    val albums: List<AlbumGroup> = emptyList(),
+    val searchQuery: String = "",
+    val viewMode: LibraryViewMode = LibraryViewMode.SONGS,
+    val sortOption: LibrarySortOption = LibrarySortOption.ARTIST,
+    val activeArtistFilter: String? = null,
+    val activeAlbumFilter: String? = null,
+    val selectedSongIds: Set<Long> = emptySet(),
+    val isBusySaving: Boolean = false
+) {
+    val compatibleCount: Int
+        get() = allSongs.count { it.compatibilityStatus == CompatibilityStatus.COMPATIBLE }
+    val needsConversionCount: Int
+        get() = allSongs.count { it.compatibilityStatus == CompatibilityStatus.NEEDS_CONVERSION }
+    val needsOptimizationCount: Int
+        get() = allSongs.count { it.compatibilityStatus == CompatibilityStatus.NEEDS_OPTIMIZATION }
+}
+
+class PodForgeViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val context = application.applicationContext
+    private val libraryRepo = MusicLibraryRepository(context)
+    private val prefsRepo = PreferencesRepository(context)
+    private val player = AudioPreviewPlayer(context)
+
+    val preferences: StateFlow<IPodPreferences> = prefsRepo.preferencesFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = IPodPreferences()
+    )
+
+    val playbackState: StateFlow<PlaybackState> = player.state
+
+    private val _allSongs = MutableStateFlow<List<SongItem>>(emptyList())
+    private val _isLoading = MutableStateFlow(false)
+    private val _hasPermission = MutableStateFlow(false)
+    private val _searchQuery = MutableStateFlow("")
+    private val _viewMode = MutableStateFlow(LibraryViewMode.SONGS)
+    private val _sortOption = MutableStateFlow(LibrarySortOption.ARTIST)
+    private val _activeArtistFilter = MutableStateFlow<String?>(null)
+    private val _activeAlbumFilter = MutableStateFlow<String?>(null)
+    private val _selectedSongIds = MutableStateFlow<Set<Long>>(emptySet())
+    private val _isBusySaving = MutableStateFlow(false)
+
+    private val _jobs = MutableStateFlow<List<ConversionJob>>(emptyList())
+    val conversionJobs: StateFlow<List<ConversionJob>> = _jobs.asStateFlow()
+
+    private val _folderScanSummary = MutableStateFlow<FolderScanSummary?>(null)
+    val folderScanSummary: StateFlow<FolderScanSummary?> = _folderScanSummary.asStateFlow()
+
+    private val _batchStats = MutableStateFlow(BatchConversionStats())
+    val batchConversionStats: StateFlow<BatchConversionStats> = _batchStats.asStateFlow()
+
+    private val _events = MutableSharedFlow<UiEvent>()
+    val events: SharedFlow<UiEvent> = _events.asSharedFlow()
+
+    private var pendingRetryAction: (() -> Unit)? = null
+    private var workerJob: Job? = null
+    private var timerTickerJob: Job? = null
+    private var batchStartTimeMs: Long = 0L
+
+    private val filterParamsFlow = combine(
+        _searchQuery,
+        _viewMode,
+        _sortOption,
+        _activeArtistFilter,
+        _activeAlbumFilter
+    ) { query, mode, sort, artist, album ->
+        FilterParams(query, mode, sort, artist, album)
+    }
+
+    private val statusParamsFlow = combine(
+        _isLoading,
+        _hasPermission,
+        _selectedSongIds,
+        _isBusySaving
+    ) { loading, perm, selected, busy ->
+        StatusParams(loading, perm, selected, busy)
+    }
+
+    val libraryState: StateFlow<LibraryUiState> = combine(
+        _allSongs,
+        filterParamsFlow,
+        statusParamsFlow
+    ) { songs, filter, status ->
+        val searched = if (filter.query.isBlank()) {
+            songs
+        } else {
+            val q = filter.query.trim().lowercase()
+            songs.filter { s ->
+                s.title.lowercase().contains(q) ||
+                    s.artist.lowercase().contains(q) ||
+                    s.album.lowercase().contains(q) ||
+                    s.formatLabel.lowercase().contains(q)
+            }
+        }
+
+        val modeFiltered = searched.filter { s ->
+            val matchesMode = if (filter.mode == LibraryViewMode.NEEDS_ACTION) {
+                s.needsAnyAttention
+            } else {
+                true
+            }
+            val matchesArtist = filter.artist == null || s.artist.equals(filter.artist, ignoreCase = true)
+            val matchesAlbum = filter.album == null || s.album.equals(filter.album, ignoreCase = true)
+            matchesMode && matchesArtist && matchesAlbum
+        }
+
+        val sorted = when (filter.sort) {
+            LibrarySortOption.ARTIST -> modeFiltered.sortedWith(
+                compareBy<SongItem> { it.artist.lowercase() }
+                    .thenBy { it.album.lowercase() }
+                    .thenBy { it.trackNumber.substringBefore('/').toIntOrNull() ?: Int.MAX_VALUE }
+                    .thenBy { it.title.lowercase() }
+            )
+            LibrarySortOption.TITLE -> modeFiltered.sortedBy { it.title.lowercase() }
+            LibrarySortOption.ALBUM -> modeFiltered.sortedWith(
+                compareBy<SongItem> { it.album.lowercase() }
+                    .thenBy { it.trackNumber.substringBefore('/').toIntOrNull() ?: Int.MAX_VALUE }
+            )
+            LibrarySortOption.COMPATIBILITY -> modeFiltered.sortedByDescending { it.compatibilityStatus.ordinal }
+            LibrarySortOption.BITRATE -> modeFiltered.sortedByDescending { it.bitrateKbps }
+        }
+
+        val artists = searched
+            .groupBy { it.artist }
+            .map { (artistName, list) ->
+                ArtistGroup(
+                    name = artistName,
+                    songCount = list.size,
+                    albumCount = list.map { it.album }.distinct().size,
+                    artworkUri = list.firstOrNull { it.albumArtUri != null }?.albumArtUri,
+                    incompatibleCount = list.count { it.needsAnyAttention }
+                )
+            }
+            .sortedBy { it.name.lowercase() }
+
+        val albums = searched
+            .groupBy { it.album to (it.albumArtist.ifBlank { it.artist }) }
+            .map { (key, list) ->
+                AlbumGroup(
+                    name = key.first,
+                    artist = key.second,
+                    songCount = list.size,
+                    artworkUri = list.firstOrNull { it.albumArtUri != null }?.albumArtUri,
+                    songIds = list.map { it.id },
+                    incompatibleCount = list.count { it.needsAnyAttention }
+                )
+            }
+            .sortedBy { it.name.lowercase() }
+
+        LibraryUiState(
+            isLoading = status.isLoading,
+            hasAudioPermission = status.hasPermission,
+            allSongs = songs,
+            filteredSongs = sorted,
+            artists = artists,
+            albums = albums,
+            searchQuery = filter.query,
+            viewMode = filter.mode,
+            sortOption = filter.sort,
+            activeArtistFilter = filter.artist,
+            activeAlbumFilter = filter.album,
+            selectedSongIds = status.selectedIds,
+            isBusySaving = status.isBusySaving
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = LibraryUiState()
+    )
+
+    private data class FilterParams(
+        val query: String,
+        val mode: LibraryViewMode,
+        val sort: LibrarySortOption,
+        val artist: String?,
+        val album: String?
+    )
+
+    private data class StatusParams(
+        val isLoading: Boolean,
+        val hasPermission: Boolean,
+        val selectedIds: Set<Long>,
+        val isBusySaving: Boolean
+    )
+
+    fun onPermissionResult(granted: Boolean) {
+        _hasPermission.value = granted
+        refreshLibrary()
+    }
+
+    fun refreshLibrary() {
+        viewModelScope.launch {
+            _isLoading.value = true
+            try {
+                val model = preferences.value.iPodModel
+                val loaded = libraryRepo.loadLibrary(model)
+                _allSongs.value = loaded
+            } finally {
+                _isLoading.value = false
+            }
+        }
+    }
+
+    fun onSafFilesImported(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        uris.forEach { uri ->
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+            libraryRepo.registerSafUri(uri)
+        }
+        refreshLibrary()
+        viewModelScope.launch {
+            _events.emit(UiEvent.ShowMessage("${uris.size} archivo(s) importado(s) a la biblioteca"))
+        }
+    }
+
+    fun onFolderTreeSelected(treeUri: Uri) {
+        try {
+            context.contentResolver.takePersistableUriPermission(
+                treeUri,
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: Exception) {
+        }
+        viewModelScope.launch {
+            _isLoading.value = true
+            try {
+                val model = preferences.value.iPodModel
+                val (folderName, songs) = libraryRepo.scanFolderTree(treeUri, model)
+                val loaded = libraryRepo.loadLibrary(model)
+                _allSongs.value = loaded
+                if (songs.isEmpty()) {
+                    _events.emit(UiEvent.ShowMessage("No se encontraron archivos de audio en \"$folderName\""))
+                } else {
+                    _folderScanSummary.value = FolderScanSummary(folderName, songs)
+                }
+            } finally {
+                _isLoading.value = false
+            }
+        }
+    }
+
+    fun dismissFolderScanSummary() {
+        _folderScanSummary.value = null
+    }
+
+    fun convertFolderSongs(onlyIncompatible: Boolean) {
+        val summary = _folderScanSummary.value ?: return
+        _folderScanSummary.value = null
+        val targets = if (onlyIncompatible) {
+            summary.songs.filter { it.needsConversion }
+        } else {
+            summary.songs
+        }
+        if (targets.isEmpty()) {
+            viewModelScope.launch {
+                _events.emit(UiEvent.ShowMessage("Todas las pistas de \"${summary.folderName}\" ya son compatibles con iPod"))
+            }
+            return
+        }
+        enqueueBatchOptimization(targets)
+    }
+
+    fun updateSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun setViewMode(mode: LibraryViewMode) {
+        _viewMode.value = mode
+        if (mode != LibraryViewMode.SONGS) {
+            _activeArtistFilter.value = null
+            _activeAlbumFilter.value = null
+        }
+    }
+
+    fun setSortOption(option: LibrarySortOption) {
+        _sortOption.value = option
+    }
+
+    fun filterByArtist(artistName: String) {
+        _activeArtistFilter.value = artistName
+        _activeAlbumFilter.value = null
+        _viewMode.value = LibraryViewMode.SONGS
+    }
+
+    fun filterByAlbum(albumName: String) {
+        _activeAlbumFilter.value = albumName
+        _activeArtistFilter.value = null
+        _viewMode.value = LibraryViewMode.SONGS
+    }
+
+    fun clearSubFilters() {
+        _activeArtistFilter.value = null
+        _activeAlbumFilter.value = null
+    }
+
+    fun toggleSongSelection(songId: Long) {
+        _selectedSongIds.update { current ->
+            if (songId in current) current - songId else current + songId
+        }
+    }
+
+    fun selectSongs(ids: Collection<Long>) {
+        _selectedSongIds.update { it + ids }
+    }
+
+    fun clearSelection() {
+        _selectedSongIds.value = emptySet()
+    }
+
+    fun findSongById(songId: Long): SongItem? = _allSongs.value.firstOrNull { it.id == songId }
+
+    suspend fun loadEmbeddedArtworkBytes(song: SongItem): ByteArray? = withContext(Dispatchers.IO) {
+        AudioMetadataProber.extractEmbeddedArtBytes(context, song.contentUri)
+    }
+
+    suspend fun processCoverImageUri(uri: Uri): ByteArray? = withContext(Dispatchers.IO) {
+        ArtworkProcessor.processFromUri(context, uri, preferences.value.artworkResolution.pixels)
+    }
+
+    fun saveMetadataTags(
+        song: SongItem,
+        draft: SongMetadataDraft,
+        exportCopy: Boolean
+    ) {
+        viewModelScope.launch {
+            _isBusySaving.value = true
+            try {
+                val optimizedDraft = if (draft.coverArtJpeg != null && !draft.coverArtRemoved) {
+                    val targetPx = preferences.value.artworkResolution.pixels
+                    val processed = withContext(Dispatchers.IO) {
+                        ArtworkProcessor.processBytes(draft.coverArtJpeg, targetPx) ?: draft.coverArtJpeg
+                    }
+                    draft.copy(coverArtJpeg = processed)
+                } else {
+                    draft
+                }
+
+                val organize = preferences.value.organizeByArtistAlbum
+                when (val result = libraryRepo.writeMetadataTags(song, optimizedDraft, exportCopy, organize)) {
+                    is TagWriteResult.Success -> {
+                        refreshLibrary()
+                        val msg = if (result.exportedCopy) {
+                            if (organize) "Copia guardada en Music/PodForge/Artista/Álbum"
+                            else "Copia optimizada guardada en Music/PodForge"
+                        } else {
+                            "Etiquetas y carátula actualizadas"
+                        }
+                        _events.emit(UiEvent.ShowMessage(msg))
+                        _events.emit(UiEvent.MetadataSaved)
+                    }
+                    is TagWriteResult.RequiresWriteApproval -> {
+                        pendingRetryAction = {
+                            saveMetadataTags(song, optimizedDraft, exportCopy = false)
+                        }
+                        _events.emit(UiEvent.RequestWriteApproval(result.intentSender))
+                    }
+                    is TagWriteResult.Error -> {
+                        _events.emit(UiEvent.ShowMessage(result.message))
+                    }
+                }
+            } finally {
+                _isBusySaving.value = false
+            }
+        }
+    }
+
+    fun onWriteApprovalResult(approved: Boolean) {
+        val action = pendingRetryAction
+        pendingRetryAction = null
+        if (approved && action != null) {
+            action.invoke()
+        } else if (!approved) {
+            viewModelScope.launch {
+                _events.emit(UiEvent.ShowMessage("Permiso denegado. Puedes usar 'Exportar copia en PodForge'."))
+            }
+        }
+    }
+
+    fun applyBatchMetadata(
+        songIds: Set<Long>,
+        artist: String?,
+        album: String?,
+        albumArtist: String?,
+        year: String?,
+        genre: String?,
+        coverArtJpeg: ByteArray?
+    ) {
+        val targets = _allSongs.value.filter { it.id in songIds }
+        if (targets.isEmpty()) return
+
+        viewModelScope.launch {
+            _isBusySaving.value = true
+            var exportedCount = 0
+            var convertedCount = 0
+            try {
+                val prefs = preferences.value
+                val processedArt = coverArtJpeg?.let { bytes ->
+                    withContext(Dispatchers.IO) {
+                        ArtworkProcessor.processBytes(bytes, prefs.artworkResolution.pixels) ?: bytes
+                    }
+                }
+                for (song in targets) {
+                    val existingArt = if (processedArt == null) {
+                        loadEmbeddedArtworkBytes(song)
+                    } else {
+                        processedArt
+                    }
+                    val draft = SongMetadataDraft(
+                        title = song.title,
+                        artist = artist?.takeIf { it.isNotBlank() } ?: song.artist,
+                        album = album?.takeIf { it.isNotBlank() } ?: song.album,
+                        albumArtist = albumArtist?.takeIf { it.isNotBlank() } ?: song.albumArtist,
+                        trackNumber = song.trackNumber,
+                        year = year?.takeIf { it.isNotBlank() } ?: song.year,
+                        genre = genre?.takeIf { it.isNotBlank() } ?: song.genre,
+                        coverArtJpeg = existingArt,
+                        coverArtModified = processedArt != null
+                    )
+
+                    if (song.needsConversion) {
+                        enqueueConversionInternal(
+                            song = song,
+                            draft = draft,
+                            format = prefs.defaultOutputFormat,
+                            sampleRateHz = prefs.targetSampleRateHz
+                        )
+                        convertedCount++
+                    } else {
+                        val res = libraryRepo.writeMetadataTags(
+                            song = song,
+                            draft = draft,
+                            exportCopy = true,
+                            organizeByArtistAlbum = prefs.organizeByArtistAlbum
+                        )
+                        if (res is TagWriteResult.Success) exportedCount++
+                    }
+                }
+                clearSelection()
+                refreshLibrary()
+                val msg = buildString {
+                    if (exportedCount > 0) append("$exportedCount pista(s) exportadas con nuevas etiquetas. ")
+                    if (convertedCount > 0) append("$convertedCount pista(s) enviadas a la cola de conversión iPod.")
+                }.trim().ifBlank { "Operación en lote completada" }
+                _events.emit(UiEvent.ShowMessage(msg))
+            } finally {
+                _isBusySaving.value = false
+            }
+        }
+    }
+
+    fun enqueueConversion(
+        song: SongItem,
+        draft: SongMetadataDraft?,
+        format: OutputAudioFormat,
+        sampleRateHz: Int
+    ) {
+        viewModelScope.launch {
+            val prefs = preferences.value
+            val resolvedArt = when {
+                draft?.coverArtRemoved == true -> null
+                draft?.coverArtJpeg != null -> withContext(Dispatchers.IO) {
+                    ArtworkProcessor.processBytes(draft.coverArtJpeg, prefs.artworkResolution.pixels)
+                        ?: draft.coverArtJpeg
+                }
+                else -> loadEmbeddedArtworkBytes(song)?.let { raw ->
+                    withContext(Dispatchers.IO) {
+                        ArtworkProcessor.processBytes(raw, prefs.artworkResolution.pixels) ?: raw
+                    }
+                }
+            }
+            val finalDraft = (draft ?: SongMetadataDraft(
+                title = song.title,
+                artist = song.artist,
+                album = song.album,
+                albumArtist = song.albumArtist,
+                trackNumber = song.trackNumber,
+                year = song.year,
+                genre = song.genre,
+                coverArtJpeg = resolvedArt
+            )).copy(coverArtJpeg = resolvedArt)
+
+            enqueueConversionInternal(song, finalDraft, format, sampleRateHz)
+            _events.emit(UiEvent.ShowMessage("Agregado a la cola: ${finalDraft.title} (${format.shortLabel})"))
+        }
+    }
+
+    fun enqueueBatchOptimization(songs: List<SongItem>) {
+        if (songs.isEmpty()) return
+        val prefs = preferences.value
+        viewModelScope.launch {
+            for (song in songs) {
+                val art = loadEmbeddedArtworkBytes(song)?.let { raw ->
+                    withContext(Dispatchers.IO) {
+                        ArtworkProcessor.processBytes(raw, prefs.artworkResolution.pixels) ?: raw
+                    }
+                }
+                val draft = SongMetadataDraft(
+                    title = song.title,
+                    artist = song.artist,
+                    album = song.album,
+                    albumArtist = song.albumArtist,
+                    trackNumber = song.trackNumber,
+                    year = song.year,
+                    genre = song.genre,
+                    coverArtJpeg = art
+                )
+                enqueueConversionInternal(
+                    song = song,
+                    draft = draft,
+                    format = prefs.defaultOutputFormat,
+                    sampleRateHz = prefs.targetSampleRateHz
+                )
+            }
+            clearSelection()
+            _events.emit(UiEvent.ShowMessage("${songs.size} pista(s) enviadas a conversión iPod"))
+        }
+    }
+
+    private val jobDrafts = mutableMapOf<String, Pair<SongItem, SongMetadataDraft>>()
+
+    private fun enqueueConversionInternal(
+        song: SongItem,
+        draft: SongMetadataDraft,
+        format: OutputAudioFormat,
+        sampleRateHz: Int
+    ) {
+        val jobId = UUID.randomUUID().toString()
+        jobDrafts[jobId] = song to draft
+        val job = ConversionJob(
+            id = jobId,
+            sourceSongId = song.id,
+            title = draft.title.ifBlank { song.title },
+            artist = draft.artist.ifBlank { song.artist },
+            album = draft.album.ifBlank { song.album },
+            sourceFormatLabel = song.formatLabel,
+            targetFormat = format,
+            targetSampleRateHz = sampleRateHz,
+            progress = 0f,
+            status = JobStatus.QUEUED
+        )
+        _jobs.update { listOf(job) + it }
+        startWorkerIfNeeded()
+    }
+
+    private fun startWorkerIfNeeded() {
+        if (workerJob?.isActive == true) return
+        if (batchStartTimeMs == 0L || _jobs.value.none { it.status == JobStatus.RUNNING }) {
+            batchStartTimeMs = SystemClock.elapsedRealtime()
+        }
+        startBatchTimerIfNeeded()
+
+        workerJob = viewModelScope.launch {
+            while (true) {
+                val nextJob = _jobs.value.lastOrNull { it.status == JobStatus.QUEUED } ?: break
+                val payload = jobDrafts[nextJob.id] ?: continue
+                val (song, draft) = payload
+                val jobStartMs = SystemClock.elapsedRealtime()
+
+                updateJob(nextJob.id) {
+                    it.copy(
+                        status = JobStatus.RUNNING,
+                        progress = 0.02f,
+                        stageLabel = "Preparando pista…",
+                        startedAtMs = jobStartMs,
+                        elapsedMs = 0L,
+                        estimatedRemainingMs = null
+                    )
+                }
+                refreshBatchStats()
+
+                try {
+                    val tempOut = AudioTranscoder.transcodeToTempFile(
+                        context = context,
+                        sourceUri = song.contentUri,
+                        outputFormat = nextJob.targetFormat,
+                        targetSampleRateHz = nextJob.targetSampleRateHz,
+                        metadata = draft,
+                        onProgress = { progress, stage ->
+                            val now = SystemClock.elapsedRealtime()
+                            val elapsed = (now - jobStartMs).coerceAtLeast(0L)
+                            val eta = if (progress >= 0.05f) {
+                                ((elapsed / progress) - elapsed).toLong().coerceAtLeast(0L)
+                            } else {
+                                null
+                            }
+                            updateJob(nextJob.id) {
+                                it.copy(
+                                    progress = progress,
+                                    stageLabel = stage,
+                                    elapsedMs = elapsed,
+                                    estimatedRemainingMs = eta
+                                )
+                            }
+                        }
+                    )
+                    try {
+                        val (publishedUri, fileName) = libraryRepo.publishTranscodedFile(
+                            tempFile = tempOut,
+                            format = nextJob.targetFormat,
+                            draft = draft,
+                            durationMs = song.durationMs,
+                            organizeByArtistAlbum = preferences.value.organizeByArtistAlbum
+                        )
+                        val doneMs = SystemClock.elapsedRealtime()
+                        updateJob(nextJob.id) {
+                            it.copy(
+                                status = JobStatus.COMPLETED,
+                                progress = 1f,
+                                stageLabel = "Completado",
+                                completedAtMs = doneMs,
+                                elapsedMs = (doneMs - jobStartMs).coerceAtLeast(0L),
+                                estimatedRemainingMs = 0L,
+                                outputUri = publishedUri,
+                                outputFileName = fileName
+                            )
+                        }
+                        refreshLibrary()
+                    } finally {
+                        tempOut.delete()
+                    }
+                } catch (e: Exception) {
+                    val failMs = SystemClock.elapsedRealtime()
+                    updateJob(nextJob.id) {
+                        it.copy(
+                            status = JobStatus.FAILED,
+                            stageLabel = "Error",
+                            completedAtMs = failMs,
+                            elapsedMs = (failMs - jobStartMs).coerceAtLeast(0L),
+                            estimatedRemainingMs = null,
+                            errorMessage = e.message ?: "Error al convertir el audio"
+                        )
+                    }
+                } finally {
+                    jobDrafts.remove(nextJob.id)
+                    refreshBatchStats()
+                }
+            }
+            timerTickerJob?.cancel()
+            refreshBatchStats()
+        }
+    }
+
+    private fun startBatchTimerIfNeeded() {
+        if (timerTickerJob?.isActive == true) return
+        timerTickerJob = viewModelScope.launch {
+            while (isActive) {
+                val now = SystemClock.elapsedRealtime()
+                _jobs.update { list ->
+                    list.map { job ->
+                        if (job.status == JobStatus.RUNNING && job.startedAtMs > 0L) {
+                            val elapsed = (now - job.startedAtMs).coerceAtLeast(0L)
+                            val eta = if (job.progress >= 0.05f) {
+                                ((elapsed / job.progress) - elapsed).toLong().coerceAtLeast(0L)
+                            } else {
+                                job.estimatedRemainingMs
+                            }
+                            job.copy(elapsedMs = elapsed, estimatedRemainingMs = eta)
+                        } else {
+                            job
+                        }
+                    }
+                }
+                refreshBatchStats()
+                delay(250L)
+            }
+        }
+    }
+
+    private fun refreshBatchStats() {
+        val jobs = _jobs.value
+        val activeJobs = jobs.filter { it.status == JobStatus.RUNNING || it.status == JobStatus.QUEUED }
+        if (activeJobs.isEmpty()) {
+            _batchStats.value = BatchConversionStats(isActive = false)
+            batchStartTimeMs = 0L
+            return
+        }
+        val running = jobs.firstOrNull { it.status == JobStatus.RUNNING }
+        val relevantBatch = jobs.filter {
+            it.status == JobStatus.RUNNING ||
+                it.status == JobStatus.QUEUED ||
+                (it.completedAtMs > 0L && it.completedAtMs >= batchStartTimeMs)
+        }
+        val totalCount = relevantBatch.size.coerceAtLeast(1)
+        val doneCount = relevantBatch.count { it.status == JobStatus.COMPLETED || it.status == JobStatus.FAILED }
+        val activeProgress = running?.progress?.coerceIn(0f, 1f) ?: 0f
+        val overallProgress = ((doneCount + activeProgress) / totalCount.toFloat()).coerceIn(0f, 1f)
+        val totalElapsed = if (batchStartTimeMs > 0L) {
+            (SystemClock.elapsedRealtime() - batchStartTimeMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val batchEta = if (overallProgress >= 0.03f && overallProgress < 1f) {
+            ((totalElapsed / overallProgress) - totalElapsed).toLong().coerceAtLeast(0L)
+        } else {
+            null
+        }
+        _batchStats.value = BatchConversionStats(
+            isActive = true,
+            activeTitle = running?.title ?: activeJobs.first().title,
+            activeStage = running?.stageLabel ?: "En cola…",
+            completedCount = doneCount,
+            totalCount = totalCount,
+            overallProgress = overallProgress,
+            totalElapsedMs = totalElapsed,
+            estimatedRemainingMs = batchEta
+        )
+    }
+
+    private fun updateJob(id: String, transform: (ConversionJob) -> ConversionJob) {
+        _jobs.update { list ->
+            list.map { if (it.id == id) transform(it) else it }
+        }
+    }
+
+    fun clearCompletedJobs() {
+        _jobs.update { list ->
+            list.filter { it.status == JobStatus.QUEUED || it.status == JobStatus.RUNNING }
+        }
+        refreshBatchStats()
+    }
+
+    fun togglePlay(song: SongItem) {
+        player.togglePlay(
+            songId = song.id,
+            uri = song.contentUri,
+            title = song.title,
+            artist = song.artist,
+            artworkUri = song.albumArtUri
+        )
+    }
+
+    fun toggleCurrentPlayPause() {
+        val state = player.state.value
+        if (state.isPlaying) player.pause() else player.resume()
+    }
+
+    fun seekPlayback(positionMs: Long) {
+        player.seekTo(positionMs)
+    }
+
+    fun stopPlayback() {
+        player.stop()
+    }
+
+    fun setIPodModel(model: IPodModel) {
+        viewModelScope.launch {
+            prefsRepo.setIPodModel(model)
+            refreshLibrary()
+        }
+    }
+
+    fun setDefaultOutputFormat(format: OutputAudioFormat) {
+        viewModelScope.launch { prefsRepo.setDefaultOutputFormat(format) }
+    }
+
+    fun setSampleRateHz(sampleRateHz: Int) {
+        viewModelScope.launch { prefsRepo.setSampleRateHz(sampleRateHz) }
+    }
+
+    fun setArtworkResolution(res: ArtworkResolution) {
+        viewModelScope.launch { prefsRepo.setArtworkResolution(res) }
+    }
+
+    fun setOrganizeByArtistAlbum(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setOrganizeByArtistAlbum(enabled) }
+    }
+
+    fun setDarkTheme(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setDarkTheme(enabled) }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        player.release()
+    }
+}
