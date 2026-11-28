@@ -127,6 +127,7 @@ fun LibraryScreen(
     onSongClick: (SongItem) -> Unit,
     onTogglePlaySong: (SongItem) -> Unit,
     onProcessCoverUri: suspend (android.net.Uri) -> ByteArray?,
+    onLoadSelectionOwnArtwork: suspend (Set<Long>) -> ByteArray?,
     onApplyBatchMetadata: (
         songIds: Set<Long>,
         artist: String?,
@@ -313,9 +314,10 @@ fun LibraryScreen(
                     // Telemetry summary bar
                     LibraryTelemetryStrip(
                         total = state.visibleSongs.size,
-                        compatible = state.compatibleCount,
+                        compatible = state.ipodCompatibleCount,
                         pending = state.pendingCount,
                         hasUnconverted = state.needsConversionCount > 0,
+                        onFilterCompatible = { onViewModeChange(LibraryViewMode.COMPATIBLE) },
                         onFilterNeedsAction = { onViewModeChange(LibraryViewMode.NEEDS_ACTION) }
                     )
 
@@ -383,6 +385,7 @@ fun LibraryScreen(
 
                         LibraryViewMode.entries.forEach { mode ->
                             val badgeCount = when (mode) {
+                                LibraryViewMode.COMPATIBLE -> state.ipodCompatibleCount
                                 LibraryViewMode.NEEDS_ACTION -> state.pendingCount
                                 LibraryViewMode.UNCONVERTED -> state.needsConversionCount
                                 LibraryViewMode.MISSING_INFO -> state.missingInfoCount
@@ -491,6 +494,7 @@ fun LibraryScreen(
                             }
                         }
                         LibraryViewMode.SONGS,
+                        LibraryViewMode.COMPATIBLE,
                         LibraryViewMode.NEEDS_ACTION,
                         LibraryViewMode.UNCONVERTED,
                         LibraryViewMode.MISSING_INFO -> {
@@ -569,7 +573,9 @@ fun LibraryScreen(
                                             Spacer(Modifier.height(10.dp))
                                             val emptyMsg = when {
                                                 state.hideConvertedFiles && state.visibleSongs.isEmpty() && state.hiddenConvertedCount > 0 ->
-                                                    "Todas las pistas convertidas están ocultas (${state.hiddenConvertedCount})."
+                                                    "Las pistas originales ya convertidas están ocultas (${state.hiddenConvertedCount})."
+                                                state.viewMode == LibraryViewMode.COMPATIBLE ->
+                                                    "No hay pistas compatibles con tu iPod en este filtro."
                                                 state.viewMode == LibraryViewMode.UNCONVERTED ->
                                                     "No hay archivos pendientes por convertir."
                                                 state.viewMode == LibraryViewMode.MISSING_INFO ->
@@ -629,6 +635,7 @@ fun LibraryScreen(
             initialAlbum = batchDialogAlbumHint?.name ?: "",
             initialAlbumArtist = batchDialogAlbumHint?.artist ?: "",
             onProcessCoverUri = onProcessCoverUri,
+            onLoadAlbumCoverFromSelection = { onLoadSelectionOwnArtwork(state.selectedSongIds) },
             onDismiss = {
                 showBatchEditDialog = false
                 batchDialogAlbumHint = null
@@ -712,6 +719,7 @@ private fun LibraryTelemetryStrip(
     compatible: Int,
     pending: Int,
     hasUnconverted: Boolean,
+    onFilterCompatible: () -> Unit,
     onFilterNeedsAction: () -> Unit
 ) {
     Row(
@@ -728,8 +736,9 @@ private fun LibraryTelemetryStrip(
         )
         TelemetryStatCard(
             value = compatible.toString(),
-            label = "Listas iPod",
+            label = "Compatibles",
             accent = VerifiedEmerald,
+            onClick = onFilterCompatible,
             modifier = Modifier.weight(1f)
         )
         TelemetryStatCard(

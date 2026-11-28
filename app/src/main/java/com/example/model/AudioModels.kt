@@ -100,11 +100,13 @@ data class IPodPreferences(
     val artworkResolution: ArtworkResolution = ArtworkResolution.PX_800,
     val organizeByArtistAlbum: Boolean = true,
     val hideConvertedFiles: Boolean = true,
+    val fastConversionMode: Boolean = true,
     val darkTheme: Boolean = true
 )
 
 enum class LibraryViewMode(val label: String) {
     SONGS("Canciones"),
+    COMPATIBLE("Compatibles iPod"),
     NEEDS_ACTION("Pendientes"),
     UNCONVERTED("No convertidos"),
     MISSING_INFO("Info faltante"),
@@ -157,6 +159,16 @@ data class SongItem(
 
     val isConvertedOrExport: Boolean
         get() = isPodForgeExport || isConvertedSource
+
+    val isIPodCompatibleAudio: Boolean
+        get() = compatibilityStatus != CompatibilityStatus.NEEDS_CONVERSION
+
+    val isM4aFile: Boolean
+        get() = formatLabel.equals("M4A", ignoreCase = true) ||
+            displayName.substringAfterLast('.', "").equals("m4a", ignoreCase = true)
+
+    val shouldHideWhenHidingConverted: Boolean
+        get() = isConvertedSource && !isPodForgeExport
 
     val hasMissingInfo: Boolean
         get() = hasMissingTitle ||

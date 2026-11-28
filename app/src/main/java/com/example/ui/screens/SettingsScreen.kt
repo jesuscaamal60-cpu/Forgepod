@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -54,6 +55,7 @@ fun SettingsScreen(
     onSelectArtworkRes: (ArtworkResolution) -> Unit,
     onToggleOrganizeFolders: (Boolean) -> Unit,
     onToggleHideConverted: (Boolean) -> Unit,
+    onToggleFastConversion: (Boolean) -> Unit,
     onToggleDarkTheme: (Boolean) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -266,7 +268,7 @@ fun SettingsScreen(
                                         style = MaterialTheme.typography.titleSmall
                                     )
                                     Text(
-                                        text = "Evita duplicados ocultando pistas convertidas y copias de PodForge",
+                                        text = "Oculta las pistas originales ya convertidas y deja solo las versiones compatibles con iPod",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -277,6 +279,37 @@ fun SettingsScreen(
                                 checked = preferences.hideConvertedFiles,
                                 onCheckedChange = onToggleHideConverted,
                                 modifier = Modifier.testTag("hide_converted_switch")
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Filled.Speed, contentDescription = null)
+                                Column {
+                                    Text(
+                                        text = "Conversión rápida en paralelo",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        text = "Convierte varias canciones a la vez en memoria y omite recodificar M4A ya compatibles",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Switch(
+                                checked = preferences.fastConversionMode,
+                                onCheckedChange = onToggleFastConversion,
+                                modifier = Modifier.testTag("fast_conversion_switch")
                             )
                         }
 

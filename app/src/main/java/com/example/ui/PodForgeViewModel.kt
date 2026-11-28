@@ -73,6 +73,8 @@ data class LibraryUiState(
 ) {
     val compatibleCount: Int
         get() = visibleSongs.count { !it.isPendingOrMissingInfo }
+    val ipodCompatibleCount: Int
+        get() = visibleSongs.count { it.isIPodCompatibleAudio }
     val needsConversionCount: Int
         get() = visibleSongs.count { it.isUnconvertedPending }
     val missingInfoCount: Int
@@ -164,9 +166,9 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
         mergedConvertedKeysFlow
     ) { rawSongs, filter, status, prefs, convKeys ->
         val songs = MusicLibraryRepository.enrichConvertedFlags(rawSongs, convKeys)
-        val hiddenConvertedCount = songs.count { it.isConvertedOrExport }
+        val hiddenConvertedCount = songs.count { it.shouldHideWhenHidingConverted }
         val baseSongs = if (prefs.hideConvertedFiles) {
-            songs.filterNot { it.isConvertedOrExport }
+            songs.filterNot { it.shouldHideWhenHidingConverted }
         } else {
             songs
         }
@@ -185,6 +187,7 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
 
         val modeFiltered = searched.filter { s ->
             val matchesMode = when (filter.mode) {
+                LibraryViewMode.COMPATIBLE -> s.isIPodCompatibleAudio
                 LibraryViewMode.NEEDS_ACTION -> s.isPendingOrMissingInfo
                 LibraryViewMode.UNCONVERTED -> s.isUnconvertedPending
                 LibraryViewMode.MISSING_INFO -> s.hasMissingInfo
@@ -411,6 +414,63 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
 
     suspend fun loadEmbeddedArtworkBytes(song: SongItem): ByteArray? = withContext(Dispatchers.IO) {
         AudioMetadataProber.extractEmbeddedArtBytes(context, song.contentUri)
+    }
+
+    suspend fun loadSongOwnArtworkBytes(song: SongItem): ByteArray? = withContext(Dispatchers.IO) {
+        val targetPx = preferences.value.artworkResolution.pixels
+        // 1. Embedded artwork directly inside this audio file
+        AudioMetadataProber.extractEmbeddedArtBytes(context, song.contentUri)?.let { raw ->
+            return@withContext ArtworkProcessor.processBytes(raw, targetPx) ?: raw
+        }
+        // 2. MediaStore album art URI if distinct from contentUri
+        song.albumArtUri?.takeIf { it != song.contentUri }?.let { artUri ->
+            ArtworkProcessor.processFromUri(context, artUri, targetPx)?.let { processed ->
+                return@withContext processed
+            }
+        }
+        // 3. System thumbnail loader (API 29+)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            try {
+                val bmp = context.contentResolver.loadThumbnail(
+                    song.contentUri,
+                    android.util.Size(targetPx, targetPx),
+                    null
+                )
+                val out = java.io.ByteArrayOutputStream()
+                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, out)
+                bmp.recycle()
+                ArtworkProcessor.processBytes(out.toByteArray(), targetPx)?.let { processed ->
+                    return@withContext processed
+                }
+            } catch (_: Exception) {
+            }
+        }
+        // 4. Another song from the same album in the library
+        val albumName = song.album.trim()
+        if (albumName.isNotBlank() && albumName != "Álbum desconocido") {
+            val siblings = _allSongs.value.filter {
+                it.id != song.id && it.album.equals(albumName, ignoreCase = true)
+            }
+            for (sibling in siblings) {
+                AudioMetadataProber.extractEmbeddedArtBytes(context, sibling.contentUri)?.let { raw ->
+                    return@withContext ArtworkProcessor.processBytes(raw, targetPx) ?: raw
+                }
+                sibling.albumArtUri?.takeIf { it != sibling.contentUri }?.let { artUri ->
+                    ArtworkProcessor.processFromUri(context, artUri, targetPx)?.let { processed ->
+                        return@withContext processed
+                    }
+                }
+            }
+        }
+        null
+    }
+
+    suspend fun loadSelectionOwnArtworkBytes(songIds: Set<Long>): ByteArray? = withContext(Dispatchers.IO) {
+        val targets = _allSongs.value.filter { it.id in songIds }
+        for (song in targets) {
+            loadSongOwnArtworkBytes(song)?.let { return@withContext it }
+        }
+        null
     }
 
     suspend fun processCoverImageUri(uri: Uri): ByteArray? = withContext(Dispatchers.IO) {
@@ -642,21 +702,14 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
         startWorkerIfNeeded()
     }
 
-    private fun startWorkerIfNeeded() {
-        if (workerJob?.isActive == true) return
-        if (batchStartTimeMs == 0L || _jobs.value.none { it.status == JobStatus.RUNNING }) {
-            batchStartTimeMs = SystemClock.elapsedRealtime()
-        }
-        startBatchTimerIfNeeded()
+    private val jobClaimLock = Any()
 
-        workerJob = viewModelScope.launch {
-            while (true) {
-                val nextJob = _jobs.value.lastOrNull { it.status == JobStatus.QUEUED } ?: break
-                val payload = jobDrafts[nextJob.id] ?: continue
-                val (song, draft) = payload
-                val jobStartMs = SystemClock.elapsedRealtime()
-
-                updateJob(nextJob.id) {
+    private fun claimNextQueuedJob(): ConversionJob? = synchronized(jobClaimLock) {
+        val next = _jobs.value.lastOrNull { it.status == JobStatus.QUEUED } ?: return null
+        val jobStartMs = SystemClock.elapsedRealtime()
+        _jobs.update { list ->
+            list.map {
+                if (it.id == next.id) {
                     it.copy(
                         status = JobStatus.RUNNING,
                         progress = 0.02f,
@@ -665,90 +718,128 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
                         elapsedMs = 0L,
                         estimatedRemainingMs = null
                     )
-                }
-                refreshBatchStats()
-
-                try {
-                    val tempOut = AudioTranscoder.transcodeToTempFile(
-                        context = context,
-                        sourceUri = song.contentUri,
-                        outputFormat = nextJob.targetFormat,
-                        targetSampleRateHz = nextJob.targetSampleRateHz,
-                        metadata = draft,
-                        onProgress = { progress, stage ->
-                            val now = SystemClock.elapsedRealtime()
-                            val elapsed = (now - jobStartMs).coerceAtLeast(0L)
-                            val eta = if (progress >= 0.05f) {
-                                ((elapsed / progress) - elapsed).toLong().coerceAtLeast(0L)
-                            } else {
-                                null
-                            }
-                            updateJob(nextJob.id) {
-                                it.copy(
-                                    progress = progress,
-                                    stageLabel = stage,
-                                    elapsedMs = elapsed,
-                                    estimatedRemainingMs = eta
-                                )
-                            }
-                        }
-                    )
-                    try {
-                        val (publishedUri, fileName) = libraryRepo.publishTranscodedFile(
-                            tempFile = tempOut,
-                            format = nextJob.targetFormat,
-                            draft = draft,
-                            durationMs = song.durationMs,
-                            organizeByArtistAlbum = preferences.value.organizeByArtistAlbum
-                        )
-                        val newKeys = buildList {
-                            add(song.contentUri.toString())
-                            song.conversionSignature()?.let { add(it) }
-                            val draftTitle = draft.title.trim().lowercase()
-                            val draftArtist = draft.artist.trim().lowercase()
-                            if (draftTitle.isNotBlank() && draftArtist.isNotBlank() && draftArtist != "artista desconocido") {
-                                add("$draftTitle||$draftArtist")
-                            }
-                        }
-                        _sessionConvertedKeys.update { it + newKeys }
-                        prefsRepo.markSongsConverted(newKeys)
-
-                        val doneMs = SystemClock.elapsedRealtime()
-                        updateJob(nextJob.id) {
-                            it.copy(
-                                status = JobStatus.COMPLETED,
-                                progress = 1f,
-                                stageLabel = "Completado",
-                                completedAtMs = doneMs,
-                                elapsedMs = (doneMs - jobStartMs).coerceAtLeast(0L),
-                                estimatedRemainingMs = 0L,
-                                outputUri = publishedUri,
-                                outputFileName = fileName
-                            )
-                        }
-                        refreshLibrary()
-                    } finally {
-                        tempOut.delete()
-                    }
-                } catch (e: Exception) {
-                    val failMs = SystemClock.elapsedRealtime()
-                    updateJob(nextJob.id) {
-                        it.copy(
-                            status = JobStatus.FAILED,
-                            stageLabel = "Error",
-                            completedAtMs = failMs,
-                            elapsedMs = (failMs - jobStartMs).coerceAtLeast(0L),
-                            estimatedRemainingMs = null,
-                            errorMessage = e.message ?: "Error al convertir el audio"
-                        )
-                    }
-                } finally {
-                    jobDrafts.remove(nextJob.id)
-                    refreshBatchStats()
+                } else {
+                    it
                 }
             }
+        }
+        next.copy(startedAtMs = jobStartMs)
+    }
+
+    private fun startWorkerIfNeeded() {
+        if (workerJob?.isActive == true) return
+        if (batchStartTimeMs == 0L || _jobs.value.none { it.status == JobStatus.RUNNING }) {
+            batchStartTimeMs = SystemClock.elapsedRealtime()
+        }
+        startBatchTimerIfNeeded()
+
+        workerJob = viewModelScope.launch {
+            val fastMode = preferences.value.fastConversionMode
+            val concurrency = if (fastMode) {
+                Runtime.getRuntime().availableProcessors().coerceIn(2, 3)
+            } else {
+                1
+            }
+            val workers = (0 until concurrency).map {
+                launch(Dispatchers.IO) {
+                    while (isActive) {
+                        val claimed = claimNextQueuedJob() ?: break
+                        val payload = jobDrafts[claimed.id]
+                        if (payload == null) {
+                            updateJob(claimed.id) {
+                                it.copy(status = JobStatus.FAILED, stageLabel = "Error", errorMessage = "Datos de pista no disponibles")
+                            }
+                            continue
+                        }
+                        val (song, draft) = payload
+                        val jobStartMs = claimed.startedAtMs
+                        refreshBatchStats()
+
+                        try {
+                            val tempOut = AudioTranscoder.transcodeToTempFile(
+                                context = context,
+                                sourceUri = song.contentUri,
+                                outputFormat = claimed.targetFormat,
+                                targetSampleRateHz = claimed.targetSampleRateHz,
+                                metadata = draft,
+                                allowFastPassthrough = preferences.value.fastConversionMode,
+                                onProgress = { progress, stage ->
+                                    val now = SystemClock.elapsedRealtime()
+                                    val elapsed = (now - jobStartMs).coerceAtLeast(0L)
+                                    val eta = if (progress >= 0.05f) {
+                                        ((elapsed / progress) - elapsed).toLong().coerceAtLeast(0L)
+                                    } else {
+                                        null
+                                    }
+                                    updateJob(claimed.id) {
+                                        it.copy(
+                                            progress = progress,
+                                            stageLabel = stage,
+                                            elapsedMs = elapsed,
+                                            estimatedRemainingMs = eta
+                                        )
+                                    }
+                                }
+                            )
+                            try {
+                                val (publishedUri, fileName) = libraryRepo.publishTranscodedFile(
+                                    tempFile = tempOut,
+                                    format = claimed.targetFormat,
+                                    draft = draft,
+                                    durationMs = song.durationMs,
+                                    organizeByArtistAlbum = preferences.value.organizeByArtistAlbum
+                                )
+                                val newKeys = buildList {
+                                    add(song.contentUri.toString())
+                                    song.conversionSignature()?.let { add(it) }
+                                    val draftTitle = draft.title.trim().lowercase()
+                                    val draftArtist = draft.artist.trim().lowercase()
+                                    if (draftTitle.isNotBlank() && draftArtist.isNotBlank() && draftArtist != "artista desconocido") {
+                                        add("$draftTitle||$draftArtist")
+                                    }
+                                }
+                                _sessionConvertedKeys.update { it + newKeys }
+                                prefsRepo.markSongsConverted(newKeys)
+
+                                val doneMs = SystemClock.elapsedRealtime()
+                                updateJob(claimed.id) {
+                                    it.copy(
+                                        status = JobStatus.COMPLETED,
+                                        progress = 1f,
+                                        stageLabel = "Completado",
+                                        completedAtMs = doneMs,
+                                        elapsedMs = (doneMs - jobStartMs).coerceAtLeast(0L),
+                                        estimatedRemainingMs = 0L,
+                                        outputUri = publishedUri,
+                                        outputFileName = fileName
+                                    )
+                                }
+                            } finally {
+                                tempOut.delete()
+                            }
+                        } catch (e: Exception) {
+                            val failMs = SystemClock.elapsedRealtime()
+                            updateJob(claimed.id) {
+                                it.copy(
+                                    status = JobStatus.FAILED,
+                                    stageLabel = "Error",
+                                    completedAtMs = failMs,
+                                    elapsedMs = (failMs - jobStartMs).coerceAtLeast(0L),
+                                    estimatedRemainingMs = null,
+                                    errorMessage = e.message ?: "Error al convertir el audio"
+                                )
+                            }
+                        } finally {
+                            jobDrafts.remove(claimed.id)
+                            refreshBatchStats()
+                        }
+                    }
+                }
+            }
+            workers.forEach { it.join() }
             timerTickerJob?.cancel()
             refreshBatchStats()
+            refreshLibrary()
         }
     }
 
@@ -786,7 +877,7 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
             batchStartTimeMs = 0L
             return
         }
-        val running = jobs.firstOrNull { it.status == JobStatus.RUNNING }
+        val runningJobs = jobs.filter { it.status == JobStatus.RUNNING }
         val relevantBatch = jobs.filter {
             it.status == JobStatus.RUNNING ||
                 it.status == JobStatus.QUEUED ||
@@ -794,7 +885,7 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
         }
         val totalCount = relevantBatch.size.coerceAtLeast(1)
         val doneCount = relevantBatch.count { it.status == JobStatus.COMPLETED || it.status == JobStatus.FAILED }
-        val activeProgress = running?.progress?.coerceIn(0f, 1f) ?: 0f
+        val activeProgress = runningJobs.sumOf { it.progress.coerceIn(0f, 1f).toDouble() }.toFloat()
         val overallProgress = ((doneCount + activeProgress) / totalCount.toFloat()).coerceIn(0f, 1f)
         val totalElapsed = if (batchStartTimeMs > 0L) {
             (SystemClock.elapsedRealtime() - batchStartTimeMs).coerceAtLeast(0L)
@@ -806,10 +897,16 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
         } else {
             null
         }
+        val primaryRunning = runningJobs.firstOrNull()
+        val titleText = when {
+            runningJobs.size > 1 -> "${primaryRunning?.title} (+${runningJobs.size - 1} en paralelo)"
+            primaryRunning != null -> primaryRunning.title
+            else -> activeJobs.first().title
+        }
         _batchStats.value = BatchConversionStats(
             isActive = true,
-            activeTitle = running?.title ?: activeJobs.first().title,
-            activeStage = running?.stageLabel ?: "En cola…",
+            activeTitle = titleText,
+            activeStage = primaryRunning?.stageLabel ?: "En cola…",
             completedCount = doneCount,
             totalCount = totalCount,
             overallProgress = overallProgress,
@@ -879,6 +976,10 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
 
     fun setHideConvertedFiles(enabled: Boolean) {
         viewModelScope.launch { prefsRepo.setHideConvertedFiles(enabled) }
+    }
+
+    fun setFastConversionMode(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setFastConversionMode(enabled) }
     }
 
     fun setDarkTheme(enabled: Boolean) {

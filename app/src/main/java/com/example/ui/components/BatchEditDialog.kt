@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -52,6 +53,7 @@ fun BatchEditDialog(
     initialAlbum: String = "",
     initialAlbumArtist: String = "",
     onProcessCoverUri: suspend (android.net.Uri) -> ByteArray?,
+    onLoadAlbumCoverFromSelection: (suspend () -> ByteArray?)? = null,
     onDismiss: () -> Unit,
     onApply: (
         artist: String?,
@@ -69,6 +71,7 @@ fun BatchEditDialog(
     var year by remember { mutableStateOf("") }
     var genre by remember { mutableStateOf("") }
     var coverBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var coverStatusMsg by remember { mutableStateOf<String?>(null) }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -132,17 +135,52 @@ fun BatchEditDialog(
                         }
                     }
 
-                    OutlinedButton(
-                        onClick = {
-                            photoPicker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("batch_pick_cover_button")
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(if (coverBytes == null) "Elegir carátula" else "Cambiar carátula")
+                        OutlinedButton(
+                            onClick = {
+                                coverStatusMsg = null
+                                photoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("batch_pick_cover_button")
+                        ) {
+                            Text(if (coverBytes == null) "Elegir de galería" else "Cambiar carátula")
+                        }
+                        if (onLoadAlbumCoverFromSelection != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        val loaded = onLoadAlbumCoverFromSelection()
+                                        if (loaded != null) {
+                                            coverBytes = loaded
+                                            coverStatusMsg = "Carátula tomada de la canción."
+                                        } else {
+                                            coverStatusMsg = "No hay imagen guardada en la selección."
+                                        }
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("batch_pick_song_cover_button")
+                            ) {
+                                Icon(Icons.Filled.Album, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Imagen de la canción")
+                            }
+                        }
+                        coverStatusMsg?.let { msg ->
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
 

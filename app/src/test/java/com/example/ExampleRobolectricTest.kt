@@ -83,16 +83,24 @@ class ExampleRobolectricTest {
 
     assertTrue(enriched[0].isConvertedSource)
     assertTrue(enriched[0].isConvertedOrExport)
+    assertFalse(enriched[0].isIPodCompatibleAudio)
+    assertTrue(enriched[0].shouldHideWhenHidingConverted)
     assertFalse(enriched[0].isUnconvertedPending)
 
     assertTrue(enriched[1].isPodForgeExport)
     assertTrue(enriched[1].isConvertedOrExport)
+    assertTrue(enriched[1].isIPodCompatibleAudio)
+    assertFalse(enriched[1].shouldHideWhenHidingConverted)
 
     assertFalse(enriched[2].isConvertedOrExport)
+    assertFalse(enriched[2].isIPodCompatibleAudio)
+    assertFalse(enriched[2].shouldHideWhenHidingConverted)
     assertTrue(enriched[2].isUnconvertedPending)
     assertTrue(enriched[2].isPendingOrMissingInfo)
 
     assertFalse(enriched[3].isConvertedOrExport)
+    assertTrue(enriched[3].isIPodCompatibleAudio)
+    assertFalse(enriched[3].shouldHideWhenHidingConverted)
     assertFalse(enriched[3].isUnconvertedPending)
     assertTrue(enriched[3].hasMissingInfo)
     assertTrue(enriched[3].isPendingOrMissingInfo)

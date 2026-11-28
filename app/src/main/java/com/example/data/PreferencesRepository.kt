@@ -29,6 +29,7 @@ class PreferencesRepository(private val context: Context) {
         val ARTWORK_RES = stringPreferencesKey("artwork_resolution")
         val ORGANIZE_BY_ARTIST_ALBUM = booleanPreferencesKey("organize_by_artist_album")
         val HIDE_CONVERTED_FILES = booleanPreferencesKey("hide_converted_files")
+        val FAST_CONVERSION_MODE = booleanPreferencesKey("fast_conversion_mode")
         val CONVERTED_SOURCE_KEYS = stringSetPreferencesKey("converted_source_keys")
         val DARK_THEME = booleanPreferencesKey("dark_theme")
     }
@@ -48,6 +49,7 @@ class PreferencesRepository(private val context: Context) {
         } ?: ArtworkResolution.PX_800
         val organizeByArtistAlbum = prefs[Keys.ORGANIZE_BY_ARTIST_ALBUM] ?: true
         val hideConvertedFiles = prefs[Keys.HIDE_CONVERTED_FILES] ?: true
+        val fastConversionMode = prefs[Keys.FAST_CONVERSION_MODE] ?: true
         val darkTheme = prefs[Keys.DARK_THEME] ?: true
 
         IPodPreferences(
@@ -57,6 +59,7 @@ class PreferencesRepository(private val context: Context) {
             artworkResolution = artworkRes,
             organizeByArtistAlbum = organizeByArtistAlbum,
             hideConvertedFiles = hideConvertedFiles,
+            fastConversionMode = fastConversionMode,
             darkTheme = darkTheme
         )
     }
@@ -87,6 +90,10 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setHideConvertedFiles(enabled: Boolean) {
         context.podForgeDataStore.edit { it[Keys.HIDE_CONVERTED_FILES] = enabled }
+    }
+
+    suspend fun setFastConversionMode(enabled: Boolean) {
+        context.podForgeDataStore.edit { it[Keys.FAST_CONVERSION_MODE] = enabled }
     }
 
     suspend fun markSongsConverted(keys: Collection<String>) {

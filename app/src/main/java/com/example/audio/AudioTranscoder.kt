@@ -9,9 +9,13 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import com.example.model.OutputAudioFormat
 import com.example.model.SongMetadataDraft
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
@@ -24,10 +28,8 @@ import java.nio.charset.StandardCharsets
 import kotlin.coroutines.coroutineContext
 
 /**
- * Pure-Android SDK audio transcoder (MediaExtractor + MediaCodec + MediaMuxer)
- * capable of decoding FLAC, OGG Vorbis, Opus, MP3, WAV, AAC/M4A, etc. into
- * iPod-compatible AAC (.m4a 320/256 kbps), AIFF Lossless, or WAV Lossless,
- * then embedding full metadata & iPod-ready cover art.
+ * High-speed pure-Android SDK audio transcoder using concurrent streaming decode->encode
+ * pipelines (zero intermediate raw PCM disk files), bulk PCM fast-paths, and throttled progress.
  */
 object AudioTranscoder {
 
@@ -37,59 +39,63 @@ object AudioTranscoder {
         outputFormat: OutputAudioFormat,
         targetSampleRateHz: Int,
         metadata: SongMetadataDraft,
+        allowFastPassthrough: Boolean = true,
         onProgress: (Float, String) -> Unit
     ): File = withContext(Dispatchers.IO) {
         val cacheDir = File(context.cacheDir, "transcode_tmp").apply { mkdirs() }
-        val tempPcm = File.createTempFile("pcm_", ".raw", cacheDir)
         val outFile = File.createTempFile("ipod_", ".${outputFormat.extension}", cacheDir)
 
         try {
             onProgress(0.03f, "Analizando pista de audio…")
-            val decodedInfo = decodeToStereo16BitPcm(
-                context = context,
-                sourceUri = sourceUri,
-                targetSampleRateHz = targetSampleRateHz,
-                pcmOutFile = tempPcm,
-                onDecodeProgress = { p ->
-                    onProgress(0.04f + p * 0.48f, "Decodificando a PCM estéreo…")
-                }
-            )
 
-            coroutineContext.ensureActive()
+            // Fast-path: if source is already AAC M4A at compatible sample rate & high bitrate,
+            // skip full decode/re-encode and copy + re-tag directly in < 0.3s.
+            if (allowFastPassthrough &&
+                (outputFormat == OutputAudioFormat.AAC_320 || outputFormat == OutputAudioFormat.AAC_256) &&
+                tryFastCopyCompatibleM4a(context, sourceUri, targetSampleRateHz, outputFormat.bitrateBps, outFile)
+            ) {
+                onProgress(0.85f, "Incrustando carátula y etiquetas MP4…")
+                Mp4AtomTagger.writeTagsToM4a(outFile, metadata)
+                onProgress(0.99f, "Guardando en Music/PodForge…")
+                return@withContext outFile
+            }
 
             when (outputFormat) {
                 OutputAudioFormat.AAC_320, OutputAudioFormat.AAC_256 -> {
-                    encodePcmToM4a(
-                        pcmFile = tempPcm,
-                        sampleRateHz = decodedInfo.sampleRateHz,
+                    transcodeStreamingToM4a(
+                        context = context,
+                        sourceUri = sourceUri,
+                        targetSampleRateHz = targetSampleRateHz,
                         bitrateBps = outputFormat.bitrateBps,
                         outM4aFile = outFile,
-                        onEncodeProgress = { p ->
-                            onProgress(0.52f + p * 0.40f, "Codificando ${outputFormat.shortLabel}…")
+                        onProgress = { p ->
+                            onProgress(0.05f + p * 0.87f, "Convirtiendo a ${outputFormat.shortLabel}…")
                         }
                     )
                     onProgress(0.94f, "Incrustando carátula y etiquetas MP4…")
                     Mp4AtomTagger.writeTagsToM4a(outFile, metadata)
                 }
                 OutputAudioFormat.AIFF_LOSSLESS -> {
-                    writePcmToAiff(
-                        pcmFile = tempPcm,
-                        sampleRateHz = decodedInfo.sampleRateHz,
+                    streamDecodedPcmToAiff(
+                        context = context,
+                        sourceUri = sourceUri,
+                        targetSampleRateHz = targetSampleRateHz,
                         outAiffFile = outFile,
                         onProgress = { p ->
-                            onProgress(0.52f + p * 0.40f, "Generando AIFF sin pérdida…")
+                            onProgress(0.05f + p * 0.87f, "Generando AIFF sin pérdida…")
                         }
                     )
                     onProgress(0.94f, "Incrustando carátula y etiquetas ID3v2.3…")
                     Id3v23TagCodec.writeId3ChunkToRiffOrAiff(outFile, metadata, isAiff = true)
                 }
                 OutputAudioFormat.WAV_LOSSLESS -> {
-                    writePcmToWav(
-                        pcmFile = tempPcm,
-                        sampleRateHz = decodedInfo.sampleRateHz,
+                    streamDecodedPcmToWav(
+                        context = context,
+                        sourceUri = sourceUri,
+                        targetSampleRateHz = targetSampleRateHz,
                         outWavFile = outFile,
                         onProgress = { p ->
-                            onProgress(0.52f + p * 0.40f, "Generando WAV sin pérdida…")
+                            onProgress(0.05f + p * 0.87f, "Generando WAV sin pérdida…")
                         }
                     )
                     onProgress(0.94f, "Incrustando carátula y etiquetas ID3v2.3…")
@@ -102,23 +108,133 @@ object AudioTranscoder {
         } catch (t: Throwable) {
             outFile.delete()
             throw t
-        } finally {
-            tempPcm.delete()
         }
     }
 
-    private data class DecodedPcmInfo(
-        val sampleRateHz: Int,
-        val totalStereoFrames: Long
-    )
-
-    private suspend fun decodeToStereo16BitPcm(
+    private fun tryFastCopyCompatibleM4a(
         context: Context,
         sourceUri: Uri,
         targetSampleRateHz: Int,
-        pcmOutFile: File,
-        onDecodeProgress: (Float) -> Unit
-    ): DecodedPcmInfo {
+        targetBitrateBps: Int,
+        outFile: File
+    ): Boolean {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(context, sourceUri, null)
+            if (extractor.trackCount != 1) return false
+            val fmt = extractor.getTrackFormat(0)
+            val mime = fmt.getString(MediaFormat.KEY_MIME)?.lowercase() ?: return false
+            if (mime != MediaFormat.MIMETYPE_AUDIO_AAC) return false
+
+            val sampleRate = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else {
+                0
+            }
+            val channels = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            } else {
+                2
+            }
+            val bitrate = if (fmt.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                fmt.getInteger(MediaFormat.KEY_BIT_RATE)
+            } else {
+                0
+            }
+
+            val nameHint = context.contentResolver.getType(sourceUri)?.lowercase() ?: ""
+            val isM4aContainer = nameHint.contains("mp4") || nameHint.contains("m4a") ||
+                sourceUri.toString().lowercase().contains(".m4a")
+            if (!isM4aContainer) return false
+            if (sampleRate != targetSampleRateHz || channels > 2) return false
+            if (bitrate in 1 until (targetBitrateBps - 16_000)) return false
+
+            context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                FileOutputStream(outFile).use { output ->
+                    input.copyTo(output, 64 * 1024)
+                }
+            } ?: return false
+            outFile.length() > 0L
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                extractor.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private class ProgressThrottler(private val onProgress: (Float) -> Unit) {
+        private var lastProgress = -1f
+        private var lastEmitMs = 0L
+
+        fun emit(progress: Float) {
+            val clamped = progress.coerceIn(0f, 1f)
+            val now = SystemClock.elapsedRealtime()
+            if (lastProgress < 0f ||
+                clamped >= 0.999f ||
+                (clamped - lastProgress >= 0.015f && now - lastEmitMs >= 100L)
+            ) {
+                lastProgress = clamped
+                lastEmitMs = now
+                onProgress(clamped)
+            }
+        }
+    }
+
+    /**
+     * Concurrent streaming decode -> resample -> encode pipeline:
+     * Decoder and AAC encoder run simultaneously over an in-memory bounded channel,
+     * eliminating ~45 MB of temporary PCM disk writes and reads per song.
+     */
+    private suspend fun transcodeStreamingToM4a(
+        context: Context,
+        sourceUri: Uri,
+        targetSampleRateHz: Int,
+        bitrateBps: Int,
+        outM4aFile: File,
+        onProgress: (Float) -> Unit
+    ) = coroutineScope {
+        val throttler = ProgressThrottler(onProgress)
+        val pcmChannel = Channel<ByteArray>(capacity = 24)
+
+        val decodeJob = async(Dispatchers.IO) {
+            try {
+                streamDecodePcm(
+                    context = context,
+                    sourceUri = sourceUri,
+                    targetSampleRateHz = targetSampleRateHz,
+                    onChunk = { chunk, progress ->
+                        pcmChannel.send(chunk)
+                        throttler.emit(progress * 0.92f)
+                    }
+                )
+            } finally {
+                pcmChannel.close()
+            }
+        }
+
+        val encodeJob = async(Dispatchers.IO) {
+            encodeChannelToM4a(
+                pcmChannel = pcmChannel,
+                sampleRateHz = targetSampleRateHz,
+                bitrateBps = bitrateBps,
+                outM4aFile = outM4aFile
+            )
+        }
+
+        decodeJob.await()
+        encodeJob.await()
+        throttler.emit(1f)
+    }
+
+    private suspend fun streamDecodePcm(
+        context: Context,
+        sourceUri: Uri,
+        targetSampleRateHz: Int,
+        onChunk: suspend (ByteArray, Float) -> Unit
+    ) {
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         try {
@@ -171,39 +287,46 @@ object AudioTranscoder {
             val bufferInfo = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
-            var totalStereoFrames = 0L
+            var latestProgress = 0f
             val resampler = StereoLinearResampler()
 
-            BufferedOutputStream(FileOutputStream(pcmOutFile), 64 * 1024).use { pcmOut ->
-                while (!outputDone) {
-                    coroutineContext.ensureActive()
+            while (!outputDone) {
+                coroutineContext.ensureActive()
+                var madeProgress = false
 
-                    if (!inputDone) {
-                        val inIdx = decoder.dequeueInputBuffer(10_000)
-                        if (inIdx >= 0) {
-                            val inBuf = decoder.getInputBuffer(inIdx)!!
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize < 0) {
-                                decoder.queueInputBuffer(
-                                    inIdx,
-                                    0,
-                                    0,
-                                    0L,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                                )
-                                inputDone = true
-                            } else {
-                                val pts = extractor.sampleTime
-                                decoder.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
-                                extractor.advance()
-                                if (durationUs > 1L) {
-                                    onDecodeProgress((pts.toFloat() / durationUs).coerceIn(0f, 1f))
-                                }
-                            }
+                // Feed up to 2 input buffers per cycle while available
+                var feeds = 0
+                while (!inputDone && feeds < 2) {
+                    val inIdx = decoder.dequeueInputBuffer(0)
+                    if (inIdx < 0) break
+                    madeProgress = true
+                    feeds++
+                    val inBuf = decoder.getInputBuffer(inIdx)!!
+                    val sampleSize = extractor.readSampleData(inBuf, 0)
+                    if (sampleSize < 0) {
+                        decoder.queueInputBuffer(
+                            inIdx,
+                            0,
+                            0,
+                            0L,
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                        )
+                        inputDone = true
+                    } else {
+                        val pts = extractor.sampleTime
+                        decoder.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                        extractor.advance()
+                        if (durationUs > 1L) {
+                            latestProgress = (pts.toFloat() / durationUs).coerceIn(0f, 1f)
                         }
                     }
+                }
 
-                    val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 10_000)
+                // Drain all immediately available decoded output buffers
+                var waitUs = if (madeProgress) 0L else 1_500L
+                while (!outputDone) {
+                    val outIdx = decoder.dequeueOutputBuffer(bufferInfo, waitUs)
+                    waitUs = 0L
                     when {
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             val outFmt = decoder.outputFormat
@@ -224,19 +347,27 @@ object AudioTranscoder {
                             if (outBuf != null && bufferInfo.size > 0) {
                                 outBuf.position(bufferInfo.offset)
                                 outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                val stereoChunk = convertToStereo16Bit(
-                                    buf = outBuf,
-                                    channels = srcChannels,
-                                    pcmEncoding = pcmEncoding
-                                )
-                                val resampledBytes = resampler.process(
-                                    stereoSamples = stereoChunk,
-                                    srcRate = srcSampleRate,
-                                    dstRate = targetSampleRateHz
-                                )
-                                if (resampledBytes.isNotEmpty()) {
-                                    pcmOut.write(resampledBytes)
-                                    totalStereoFrames += resampledBytes.size / 4L
+                                val chunkBytes = if (
+                                    pcmEncoding == AudioFormat.ENCODING_PCM_16BIT &&
+                                    srcChannels == 2 &&
+                                    srcSampleRate == targetSampleRateHz
+                                ) {
+                                    // Fast-path: bulk copy raw stereo 16-bit PCM directly
+                                    ByteArray(bufferInfo.size).also { outBuf.get(it) }
+                                } else {
+                                    val stereoChunk = convertToStereo16Bit(
+                                        buf = outBuf,
+                                        channels = srcChannels,
+                                        pcmEncoding = pcmEncoding
+                                    )
+                                    resampler.process(
+                                        stereoSamples = stereoChunk,
+                                        srcRate = srcSampleRate,
+                                        dstRate = targetSampleRateHz
+                                    )
+                                }
+                                if (chunkBytes.isNotEmpty()) {
+                                    onChunk(chunkBytes, latestProgress)
                                 }
                             }
                             decoder.releaseOutputBuffer(outIdx, false)
@@ -244,10 +375,10 @@ object AudioTranscoder {
                                 outputDone = true
                             }
                         }
+                        else -> break
                     }
                 }
             }
-            return DecodedPcmInfo(targetSampleRateHz, totalStereoFrames)
         } finally {
             try {
                 decoder?.stop()
@@ -262,6 +393,229 @@ object AudioTranscoder {
             } catch (_: Exception) {
             }
         }
+    }
+
+    private suspend fun encodeChannelToM4a(
+        pcmChannel: Channel<ByteArray>,
+        sampleRateHz: Int,
+        bitrateBps: Int,
+        outM4aFile: File
+    ) {
+        val aacMime = MediaFormat.MIMETYPE_AUDIO_AAC
+        val format = MediaFormat.createAudioFormat(aacMime, sampleRateHz, 2).apply {
+            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 64 * 1024)
+        }
+
+        val encoder = MediaCodec.createEncoderByType(aacMime)
+        var muxer: MediaMuxer? = null
+        try {
+            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            encoder.start()
+
+            muxer = MediaMuxer(outM4aFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            var muxerTrackIndex = -1
+            var muxerStarted = false
+
+            val bufferInfo = MediaCodec.BufferInfo()
+            var pendingChunk: ByteArray? = null
+            var pendingOffset = 0
+            var bytesFedTotal = 0L
+            var inputDone = false
+            var outputDone = false
+
+            while (!outputDone) {
+                coroutineContext.ensureActive()
+                var madeProgress = false
+
+                // Feed encoder input buffers until none are immediately ready or EOS reached
+                while (!inputDone) {
+                    if (pendingChunk == null || pendingOffset >= pendingChunk.size) {
+                        val next = pcmChannel.receiveCatching().getOrNull()
+                        if (next == null) {
+                            val inIdx = encoder.dequeueInputBuffer(1_500)
+                            if (inIdx >= 0) {
+                                val ptsUs = (bytesFedTotal * 1_000_000L) / (sampleRateHz * 4L)
+                                encoder.queueInputBuffer(
+                                    inIdx,
+                                    0,
+                                    0,
+                                    ptsUs,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                inputDone = true
+                                madeProgress = true
+                            }
+                            break
+                        } else {
+                            pendingChunk = next
+                            pendingOffset = 0
+                        }
+                    }
+
+                    val inIdx = encoder.dequeueInputBuffer(0)
+                    if (inIdx < 0) break
+                    madeProgress = true
+                    val inBuf = encoder.getInputBuffer(inIdx)!!
+                    inBuf.clear()
+                    val chunk = pendingChunk!!
+                    val toWrite = minOf(chunk.size - pendingOffset, inBuf.remaining())
+                    val ptsUs = (bytesFedTotal * 1_000_000L) / (sampleRateHz * 4L)
+                    inBuf.put(chunk, pendingOffset, toWrite)
+                    encoder.queueInputBuffer(inIdx, 0, toWrite, ptsUs, 0)
+                    pendingOffset += toWrite
+                    bytesFedTotal += toWrite
+                }
+
+                // Drain all available AAC frames from encoder into MediaMuxer
+                var waitUs = if (madeProgress) 0L else 1_500L
+                while (!outputDone) {
+                    val outIdx = encoder.dequeueOutputBuffer(bufferInfo, waitUs)
+                    waitUs = 0L
+                    when {
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            muxerTrackIndex = muxer.addTrack(encoder.outputFormat)
+                            muxer.start()
+                            muxerStarted = true
+                        }
+                        outIdx >= 0 -> {
+                            val outBuf = encoder.getOutputBuffer(outIdx)
+                            if (outBuf != null && bufferInfo.size > 0 &&
+                                (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
+                                muxerStarted
+                            ) {
+                                outBuf.position(bufferInfo.offset)
+                                outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                muxer.writeSampleData(muxerTrackIndex, outBuf, bufferInfo)
+                            }
+                            encoder.releaseOutputBuffer(outIdx, false)
+                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                outputDone = true
+                            }
+                        }
+                        else -> break
+                    }
+                }
+            }
+
+            if (!muxerStarted || bytesFedTotal == 0L) {
+                throw IllegalStateException("No se pudo decodificar audio válido de este archivo.")
+            }
+            muxer.stop()
+        } finally {
+            try {
+                encoder.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                encoder.release()
+            } catch (_: Exception) {
+            }
+            try {
+                muxer?.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private suspend fun streamDecodedPcmToWav(
+        context: Context,
+        sourceUri: Uri,
+        targetSampleRateHz: Int,
+        outWavFile: File,
+        onProgress: (Float) -> Unit
+    ) {
+        val throttler = ProgressThrottler(onProgress)
+        var dataSize = 0L
+        BufferedOutputStream(FileOutputStream(outWavFile), 128 * 1024).use { out ->
+            out.write(ByteArray(44)) // placeholder header
+            streamDecodePcm(
+                context = context,
+                sourceUri = sourceUri,
+                targetSampleRateHz = targetSampleRateHz,
+                onChunk = { chunk, progress ->
+                    out.write(chunk)
+                    dataSize += chunk.size
+                    throttler.emit(progress)
+                }
+            )
+        }
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(StandardCharsets.ISO_8859_1))
+            putInt((36L + dataSize).toInt())
+            put("WAVE".toByteArray(StandardCharsets.ISO_8859_1))
+            put("fmt ".toByteArray(StandardCharsets.ISO_8859_1))
+            putInt(16)
+            putShort(1)
+            putShort(2)
+            putInt(targetSampleRateHz)
+            putInt(targetSampleRateHz * 4)
+            putShort(4)
+            putShort(16)
+            put("data".toByteArray(StandardCharsets.ISO_8859_1))
+            putInt(dataSize.toInt())
+        }.array()
+        RandomAccessFile(outWavFile, "rw").use { raf ->
+            raf.seek(0L)
+            raf.write(header)
+        }
+        throttler.emit(1f)
+    }
+
+    private suspend fun streamDecodedPcmToAiff(
+        context: Context,
+        sourceUri: Uri,
+        targetSampleRateHz: Int,
+        outAiffFile: File,
+        onProgress: (Float) -> Unit
+    ) {
+        val throttler = ProgressThrottler(onProgress)
+        var pcmDataSize = 0L
+        BufferedOutputStream(FileOutputStream(outAiffFile), 128 * 1024).use { out ->
+            out.write(ByteArray(54)) // placeholder header
+            streamDecodePcm(
+                context = context,
+                sourceUri = sourceUri,
+                targetSampleRateHz = targetSampleRateHz,
+                onChunk = { chunk, progress ->
+                    // Swap LE 16-bit PCM to BE 16-bit PCM in-place
+                    var i = 0
+                    while (i + 1 < chunk.size) {
+                        val b0 = chunk[i]
+                        chunk[i] = chunk[i + 1]
+                        chunk[i + 1] = b0
+                        i += 2
+                    }
+                    out.write(chunk)
+                    pcmDataSize += chunk.size
+                    throttler.emit(progress)
+                }
+            )
+        }
+        val numSampleFrames = (pcmDataSize / 4L).toInt()
+        val ssndChunkSize = 8 + pcmDataSize.toInt()
+        val formPayloadSize = 4 + (8 + 18) + (8 + ssndChunkSize)
+        val header = ByteBuffer.allocate(54).order(ByteOrder.BIG_ENDIAN).apply {
+            put("FORM".toByteArray(StandardCharsets.ISO_8859_1))
+            putInt(formPayloadSize)
+            put("AIFF".toByteArray(StandardCharsets.ISO_8859_1))
+            put("COMM".toByteArray(StandardCharsets.ISO_8859_1))
+            putInt(18)
+            putShort(2)
+            putInt(numSampleFrames)
+            putShort(16)
+            put(encodeIeee80Extended(targetSampleRateHz.toDouble()))
+            put("SSND".toByteArray(StandardCharsets.ISO_8859_1))
+            putInt(ssndChunkSize)
+            putInt(0)
+            putInt(0)
+        }.array()
+        RandomAccessFile(outAiffFile, "rw").use { raf ->
+            raf.seek(0L)
+            raf.write(header)
+        }
+        throttler.emit(1f)
     }
 
     private fun convertToStereo16Bit(
@@ -389,211 +743,6 @@ object AudioTranscoder {
         }
     }
 
-    private suspend fun encodePcmToM4a(
-        pcmFile: File,
-        sampleRateHz: Int,
-        bitrateBps: Int,
-        outM4aFile: File,
-        onEncodeProgress: (Float) -> Unit
-    ) {
-        val totalBytes = pcmFile.length().coerceAtLeast(1L)
-        val aacMime = MediaFormat.MIMETYPE_AUDIO_AAC
-        val format = MediaFormat.createAudioFormat(aacMime, sampleRateHz, 2).apply {
-            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 32 * 1024)
-        }
-
-        val encoder = MediaCodec.createEncoderByType(aacMime)
-        var muxer: MediaMuxer? = null
-        try {
-            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            encoder.start()
-
-            muxer = MediaMuxer(outM4aFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            var muxerTrackIndex = -1
-            var muxerStarted = false
-
-            val bufferInfo = MediaCodec.BufferInfo()
-            val readBuf = ByteArray(8192)
-            var bytesReadTotal = 0L
-            var inputDone = false
-            var outputDone = false
-
-            pcmFile.inputStream().buffered(64 * 1024).use { pcmIn ->
-                while (!outputDone) {
-                    coroutineContext.ensureActive()
-
-                    if (!inputDone) {
-                        val inIdx = encoder.dequeueInputBuffer(10_000)
-                        if (inIdx >= 0) {
-                            val inBuf = encoder.getInputBuffer(inIdx)!!
-                            inBuf.clear()
-                            val maxRead = minOf(readBuf.size, inBuf.remaining())
-                            val read = pcmIn.read(readBuf, 0, maxRead)
-                            if (read <= 0) {
-                                val ptsUs = (bytesReadTotal * 1_000_000L) / (sampleRateHz * 4L)
-                                encoder.queueInputBuffer(
-                                    inIdx,
-                                    0,
-                                    0,
-                                    ptsUs,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                                )
-                                inputDone = true
-                            } else {
-                                val ptsUs = (bytesReadTotal * 1_000_000L) / (sampleRateHz * 4L)
-                                inBuf.put(readBuf, 0, read)
-                                encoder.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
-                                bytesReadTotal += read
-                                onEncodeProgress((bytesReadTotal.toFloat() / totalBytes).coerceIn(0f, 1f))
-                            }
-                        }
-                    }
-
-                    val outIdx = encoder.dequeueOutputBuffer(bufferInfo, 10_000)
-                    when {
-                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            muxerTrackIndex = muxer.addTrack(encoder.outputFormat)
-                            muxer.start()
-                            muxerStarted = true
-                        }
-                        outIdx >= 0 -> {
-                            val outBuf = encoder.getOutputBuffer(outIdx)
-                            if (outBuf != null && bufferInfo.size > 0 &&
-                                (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
-                                muxerStarted
-                            ) {
-                                outBuf.position(bufferInfo.offset)
-                                outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                muxer.writeSampleData(muxerTrackIndex, outBuf, bufferInfo)
-                            }
-                            encoder.releaseOutputBuffer(outIdx, false)
-                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                                outputDone = true
-                            }
-                        }
-                    }
-                }
-            }
-            if (muxerStarted) {
-                muxer.stop()
-            }
-        } finally {
-            try {
-                encoder.stop()
-            } catch (_: Exception) {
-            }
-            try {
-                encoder.release()
-            } catch (_: Exception) {
-            }
-            try {
-                muxer?.release()
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private suspend fun writePcmToWav(
-        pcmFile: File,
-        sampleRateHz: Int,
-        outWavFile: File,
-        onProgress: (Float) -> Unit
-    ) {
-        val dataSize = pcmFile.length()
-        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put("RIFF".toByteArray(StandardCharsets.ISO_8859_1))
-            putInt((36L + dataSize).toInt())
-            put("WAVE".toByteArray(StandardCharsets.ISO_8859_1))
-            put("fmt ".toByteArray(StandardCharsets.ISO_8859_1))
-            putInt(16) // PCM fmt chunk size
-            putShort(1) // PCM linear
-            putShort(2) // Stereo
-            putInt(sampleRateHz)
-            putInt(sampleRateHz * 4) // byte rate
-            putShort(4) // block align
-            putShort(16) // bits per sample
-            put("data".toByteArray(StandardCharsets.ISO_8859_1))
-            putInt(dataSize.toInt())
-        }.array()
-
-        BufferedOutputStream(FileOutputStream(outWavFile), 64 * 1024).use { out ->
-            out.write(header)
-            val buf = ByteArray(64 * 1024)
-            var copied = 0L
-            val total = dataSize.coerceAtLeast(1L)
-            pcmFile.inputStream().use { input ->
-                while (true) {
-                    coroutineContext.ensureActive()
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    copied += n
-                    onProgress((copied.toFloat() / total).coerceIn(0f, 1f))
-                }
-            }
-        }
-    }
-
-    private suspend fun writePcmToAiff(
-        pcmFile: File,
-        sampleRateHz: Int,
-        outAiffFile: File,
-        onProgress: (Float) -> Unit
-    ) {
-        val pcmDataSize = pcmFile.length()
-        val numSampleFrames = (pcmDataSize / 4L).toInt()
-        val ssndChunkSize = 8 + pcmDataSize.toInt()
-        val formPayloadSize = 4 + (8 + 18) + (8 + ssndChunkSize)
-
-        val header = ByteBuffer.allocate(54).order(ByteOrder.BIG_ENDIAN).apply {
-            put("FORM".toByteArray(StandardCharsets.ISO_8859_1))
-            putInt(formPayloadSize)
-            put("AIFF".toByteArray(StandardCharsets.ISO_8859_1))
-            // COMM chunk
-            put("COMM".toByteArray(StandardCharsets.ISO_8859_1))
-            putInt(18)
-            putShort(2) // channels
-            putInt(numSampleFrames)
-            putShort(16) // sampleSize bits
-            put(encodeIeee80Extended(sampleRateHz.toDouble()))
-            // SSND chunk
-            put("SSND".toByteArray(StandardCharsets.ISO_8859_1))
-            putInt(ssndChunkSize)
-            putInt(0) // offset
-            putInt(0) // blockSize
-        }.array()
-
-        BufferedOutputStream(FileOutputStream(outAiffFile), 64 * 1024).use { out ->
-            out.write(header)
-            val buf = ByteArray(64 * 1024)
-            var copied = 0L
-            val total = pcmDataSize.coerceAtLeast(1L)
-            pcmFile.inputStream().use { input ->
-                while (true) {
-                    coroutineContext.ensureActive()
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    // Swap LE 16-bit PCM to BE 16-bit PCM for AIFF
-                    var i = 0
-                    while (i + 1 < n) {
-                        val b0 = buf[i]
-                        buf[i] = buf[i + 1]
-                        buf[i + 1] = b0
-                        i += 2
-                    }
-                    out.write(buf, 0, n)
-                    copied += n
-                    onProgress((copied.toFloat() / total).coerceIn(0f, 1f))
-                }
-            }
-        }
-    }
-
-    /**
-     * Encodes an IEEE 754 80-bit extended precision float (big-endian) for AIFF COMM sampleRate.
-     */
     private fun encodeIeee80Extended(value: Double): ByteArray {
         val bytes = ByteArray(10)
         if (value == 0.0) return bytes

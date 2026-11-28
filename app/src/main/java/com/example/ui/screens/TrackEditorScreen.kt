@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.HighQuality
@@ -93,6 +94,7 @@ fun TrackEditorScreen(
     playbackState: PlaybackState,
     isBusySaving: Boolean,
     onLoadEmbeddedArt: suspend (SongItem) -> ByteArray?,
+    onLoadSongOwnArtwork: suspend (SongItem) -> ByteArray?,
     onProcessCoverUri: suspend (android.net.Uri) -> ByteArray?,
     onBack: () -> Unit,
     onTogglePlay: (SongItem) -> Unit,
@@ -136,6 +138,7 @@ fun TrackEditorScreen(
     var coverArtBytes by remember(song.id) { mutableStateOf<ByteArray?>(null) }
     var coverModified by remember(song.id) { mutableStateOf(false) }
     var coverRemoved by remember(song.id) { mutableStateOf(false) }
+    var coverNotice by remember(song.id) { mutableStateOf<String?>(null) }
 
     var selectedFormat by remember(song.id) { mutableStateOf(preferences.defaultOutputFormat) }
     var selectedSampleRate by remember(song.id) { mutableIntStateOf(preferences.targetSampleRateHz) }
@@ -420,6 +423,7 @@ fun TrackEditorScreen(
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(
                                         onClick = {
+                                            coverNotice = null
                                             photoPicker.launch(
                                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                             )
@@ -433,6 +437,7 @@ fun TrackEditorScreen(
                                     if (coverArtBytes != null && !coverRemoved) {
                                         IconButton(
                                             onClick = {
+                                                coverNotice = null
                                                 coverRemoved = true
                                                 coverModified = true
                                                 coverArtBytes = null
@@ -448,6 +453,35 @@ fun TrackEditorScreen(
                                             )
                                         }
                                     }
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            val ownArt = onLoadSongOwnArtwork(song)
+                                            if (ownArt != null) {
+                                                coverArtBytes = ownArt
+                                                coverModified = true
+                                                coverRemoved = false
+                                                coverNotice = "Imagen del álbum de la canción aplicada."
+                                            } else {
+                                                coverNotice = "Esta canción o su álbum no tienen imagen guardada."
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("pick_song_own_cover_button")
+                                ) {
+                                    Icon(Icons.Filled.Album, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Imagen de la canción", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                coverNotice?.let { notice ->
+                                    Text(
+                                        text = notice,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
                                 }
                             }
                         }

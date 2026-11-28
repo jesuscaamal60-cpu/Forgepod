@@ -338,6 +338,7 @@ fun PodForgeApp(vm: PodForgeViewModel = viewModel()) {
                                     },
                                     onTogglePlaySong = vm::togglePlay,
                                     onProcessCoverUri = vm::processCoverImageUri,
+                                    onLoadSelectionOwnArtwork = vm::loadSelectionOwnArtworkBytes,
                                     onApplyBatchMetadata = vm::applyBatchMetadata,
                                     onEnqueueBatchOptimize = { songs ->
                                         vm.enqueueBatchOptimization(songs)
@@ -366,6 +367,7 @@ fun PodForgeApp(vm: PodForgeViewModel = viewModel()) {
                                     onSelectArtworkRes = vm::setArtworkResolution,
                                     onToggleOrganizeFolders = vm::setOrganizeByArtistAlbum,
                                     onToggleHideConverted = vm::setHideConvertedFiles,
+                                    onToggleFastConversion = vm::setFastConversionMode,
                                     onToggleDarkTheme = vm::setDarkTheme
                                 )
                             }
@@ -379,6 +381,7 @@ fun PodForgeApp(vm: PodForgeViewModel = viewModel()) {
                                     playbackState = playbackState,
                                     isBusySaving = libraryState.isBusySaving,
                                     onLoadEmbeddedArt = vm::loadEmbeddedArtworkBytes,
+                                    onLoadSongOwnArtwork = vm::loadSongOwnArtworkBytes,
                                     onProcessCoverUri = vm::processCoverImageUri,
                                     onBack = { navController.popBackStack() },
                                     onTogglePlay = vm::togglePlay,
