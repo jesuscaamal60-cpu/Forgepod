@@ -99,14 +99,17 @@ data class IPodPreferences(
     val targetSampleRateHz: Int = 44_100,
     val artworkResolution: ArtworkResolution = ArtworkResolution.PX_800,
     val organizeByArtistAlbum: Boolean = true,
+    val hideConvertedFiles: Boolean = true,
     val darkTheme: Boolean = true
 )
 
 enum class LibraryViewMode(val label: String) {
     SONGS("Canciones"),
+    NEEDS_ACTION("Pendientes"),
+    UNCONVERTED("No convertidos"),
+    MISSING_INFO("Info faltante"),
     ARTISTS("Artistas"),
-    ALBUMS("Álbumes"),
-    NEEDS_ACTION("Por optimizar")
+    ALBUMS("Álbumes")
 }
 
 enum class LibrarySortOption(val label: String) {
@@ -141,6 +144,8 @@ data class SongItem(
     val artHeightPx: Int = 0,
     val isSafImported: Boolean = false,
     val isPodForgeExport: Boolean = false,
+    val isConvertedSource: Boolean = false,
+    val hasMissingTitle: Boolean = false,
     val compatibilityStatus: CompatibilityStatus = CompatibilityStatus.COMPATIBLE,
     val compatibilityReasons: List<String> = emptyList()
 ) {
@@ -149,6 +154,36 @@ data class SongItem(
 
     val needsAnyAttention: Boolean
         get() = compatibilityStatus != CompatibilityStatus.COMPATIBLE
+
+    val isConvertedOrExport: Boolean
+        get() = isPodForgeExport || isConvertedSource
+
+    val hasMissingInfo: Boolean
+        get() = hasMissingTitle ||
+            artist.isBlank() ||
+            artist == "Artista desconocido" ||
+            album.isBlank() ||
+            album == "Álbum desconocido" ||
+            !hasEmbeddedArt
+
+    val isUnconvertedPending: Boolean
+        get() = !isConvertedOrExport && needsConversion
+
+    val isPendingOrMissingInfo: Boolean
+        get() = if (isConvertedOrExport) {
+            hasMissingInfo
+        } else {
+            needsConversion || hasMissingInfo || needsAnyAttention
+        }
+
+    fun conversionSignature(): String? {
+        val cleanTitle = title.trim().lowercase()
+        val cleanArtist = artist.trim().lowercase()
+        if (cleanTitle.isBlank() || cleanArtist.isBlank() || cleanArtist == "artista desconocido") {
+            return null
+        }
+        return "$cleanTitle||$cleanArtist"
+    }
 }
 
 data class ArtistGroup(

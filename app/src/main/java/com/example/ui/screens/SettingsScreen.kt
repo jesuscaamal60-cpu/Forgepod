@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -52,6 +53,7 @@ fun SettingsScreen(
     onSelectSampleRate: (Int) -> Unit,
     onSelectArtworkRes: (ArtworkResolution) -> Unit,
     onToggleOrganizeFolders: (Boolean) -> Unit,
+    onToggleHideConverted: (Boolean) -> Unit,
     onToggleDarkTheme: (Boolean) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -244,6 +246,37 @@ fun SettingsScreen(
                                 checked = preferences.organizeByArtistAlbum,
                                 onCheckedChange = onToggleOrganizeFolders,
                                 modifier = Modifier.testTag("organize_folders_switch")
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Filled.VisibilityOff, contentDescription = null)
+                                Column {
+                                    Text(
+                                        text = "Ocultar archivos convertidos",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        text = "Evita duplicados ocultando pistas convertidas y copias de PodForge",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Switch(
+                                checked = preferences.hideConvertedFiles,
+                                onCheckedChange = onToggleHideConverted,
+                                modifier = Modifier.testTag("hide_converted_switch")
                             )
                         }
 

@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.ArtworkResolution
 import com.example.model.IPodModel
@@ -27,6 +28,8 @@ class PreferencesRepository(private val context: Context) {
         val SAMPLE_RATE_HZ = intPreferencesKey("sample_rate_hz")
         val ARTWORK_RES = stringPreferencesKey("artwork_resolution")
         val ORGANIZE_BY_ARTIST_ALBUM = booleanPreferencesKey("organize_by_artist_album")
+        val HIDE_CONVERTED_FILES = booleanPreferencesKey("hide_converted_files")
+        val CONVERTED_SOURCE_KEYS = stringSetPreferencesKey("converted_source_keys")
         val DARK_THEME = booleanPreferencesKey("dark_theme")
     }
 
@@ -44,6 +47,7 @@ class PreferencesRepository(private val context: Context) {
             ArtworkResolution.entries.firstOrNull { it.name == name }
         } ?: ArtworkResolution.PX_800
         val organizeByArtistAlbum = prefs[Keys.ORGANIZE_BY_ARTIST_ALBUM] ?: true
+        val hideConvertedFiles = prefs[Keys.HIDE_CONVERTED_FILES] ?: true
         val darkTheme = prefs[Keys.DARK_THEME] ?: true
 
         IPodPreferences(
@@ -52,8 +56,13 @@ class PreferencesRepository(private val context: Context) {
             targetSampleRateHz = sampleRate,
             artworkResolution = artworkRes,
             organizeByArtistAlbum = organizeByArtistAlbum,
+            hideConvertedFiles = hideConvertedFiles,
             darkTheme = darkTheme
         )
+    }
+
+    val convertedKeysFlow: Flow<Set<String>> = context.podForgeDataStore.data.map { prefs ->
+        prefs[Keys.CONVERTED_SOURCE_KEYS] ?: emptySet()
     }
 
     suspend fun setIPodModel(model: IPodModel) {
@@ -74,6 +83,19 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setOrganizeByArtistAlbum(enabled: Boolean) {
         context.podForgeDataStore.edit { it[Keys.ORGANIZE_BY_ARTIST_ALBUM] = enabled }
+    }
+
+    suspend fun setHideConvertedFiles(enabled: Boolean) {
+        context.podForgeDataStore.edit { it[Keys.HIDE_CONVERTED_FILES] = enabled }
+    }
+
+    suspend fun markSongsConverted(keys: Collection<String>) {
+        val valid = keys.filter { it.isNotBlank() }
+        if (valid.isEmpty()) return
+        context.podForgeDataStore.edit { prefs ->
+            val current = prefs[Keys.CONVERTED_SOURCE_KEYS] ?: emptySet()
+            prefs[Keys.CONVERTED_SOURCE_KEYS] = current + valid
+        }
     }
 
     suspend fun setDarkTheme(enabled: Boolean) {

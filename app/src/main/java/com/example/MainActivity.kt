@@ -344,7 +344,8 @@ fun PodForgeApp(vm: PodForgeViewModel = viewModel()) {
                                         navController.navigate(QueueRoute) {
                                             launchSingleTop = true
                                         }
-                                    }
+                                    },
+                                    onToggleHideConverted = vm::setHideConvertedFiles
                                 )
                             }
 
@@ -364,6 +365,7 @@ fun PodForgeApp(vm: PodForgeViewModel = viewModel()) {
                                     onSelectSampleRate = vm::setSampleRateHz,
                                     onSelectArtworkRes = vm::setArtworkResolution,
                                     onToggleOrganizeFolders = vm::setOrganizeByArtistAlbum,
+                                    onToggleHideConverted = vm::setHideConvertedFiles,
                                     onToggleDarkTheme = vm::setDarkTheme
                                 )
                             }

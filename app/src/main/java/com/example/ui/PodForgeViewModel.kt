@@ -57,6 +57,7 @@ data class LibraryUiState(
     val isLoading: Boolean = false,
     val hasAudioPermission: Boolean = false,
     val allSongs: List<SongItem> = emptyList(),
+    val visibleSongs: List<SongItem> = emptyList(),
     val filteredSongs: List<SongItem> = emptyList(),
     val artists: List<ArtistGroup> = emptyList(),
     val albums: List<AlbumGroup> = emptyList(),
@@ -66,14 +67,20 @@ data class LibraryUiState(
     val activeArtistFilter: String? = null,
     val activeAlbumFilter: String? = null,
     val selectedSongIds: Set<Long> = emptySet(),
-    val isBusySaving: Boolean = false
+    val isBusySaving: Boolean = false,
+    val hideConvertedFiles: Boolean = true,
+    val hiddenConvertedCount: Int = 0
 ) {
     val compatibleCount: Int
-        get() = allSongs.count { it.compatibilityStatus == CompatibilityStatus.COMPATIBLE }
+        get() = visibleSongs.count { !it.isPendingOrMissingInfo }
     val needsConversionCount: Int
-        get() = allSongs.count { it.compatibilityStatus == CompatibilityStatus.NEEDS_CONVERSION }
+        get() = visibleSongs.count { it.isUnconvertedPending }
+    val missingInfoCount: Int
+        get() = visibleSongs.count { it.hasMissingInfo }
+    val pendingCount: Int
+        get() = visibleSongs.count { it.isPendingOrMissingInfo }
     val needsOptimizationCount: Int
-        get() = allSongs.count { it.compatibilityStatus == CompatibilityStatus.NEEDS_OPTIMIZATION }
+        get() = visibleSongs.count { it.compatibilityStatus == CompatibilityStatus.NEEDS_OPTIMIZATION }
 }
 
 class PodForgeViewModel(application: Application) : AndroidViewModel(application) {
@@ -89,6 +96,12 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
         initialValue = IPodPreferences()
     )
 
+    private val convertedKeys: StateFlow<Set<String>> = prefsRepo.convertedKeysFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = emptySet()
+    )
+
     val playbackState: StateFlow<PlaybackState> = player.state
 
     private val _allSongs = MutableStateFlow<List<SongItem>>(emptyList())
@@ -101,6 +114,7 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
     private val _activeAlbumFilter = MutableStateFlow<String?>(null)
     private val _selectedSongIds = MutableStateFlow<Set<Long>>(emptySet())
     private val _isBusySaving = MutableStateFlow(false)
+    private val _sessionConvertedKeys = MutableStateFlow<Set<String>>(emptySet())
 
     private val _jobs = MutableStateFlow<List<ConversionJob>>(emptyList())
     val conversionJobs: StateFlow<List<ConversionJob>> = _jobs.asStateFlow()
@@ -138,16 +152,30 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
         StatusParams(loading, perm, selected, busy)
     }
 
+    private val mergedConvertedKeysFlow = combine(convertedKeys, _sessionConvertedKeys) { persisted, session ->
+        persisted + session
+    }
+
     val libraryState: StateFlow<LibraryUiState> = combine(
         _allSongs,
         filterParamsFlow,
-        statusParamsFlow
-    ) { songs, filter, status ->
-        val searched = if (filter.query.isBlank()) {
+        statusParamsFlow,
+        preferences,
+        mergedConvertedKeysFlow
+    ) { rawSongs, filter, status, prefs, convKeys ->
+        val songs = MusicLibraryRepository.enrichConvertedFlags(rawSongs, convKeys)
+        val hiddenConvertedCount = songs.count { it.isConvertedOrExport }
+        val baseSongs = if (prefs.hideConvertedFiles) {
+            songs.filterNot { it.isConvertedOrExport }
+        } else {
             songs
+        }
+
+        val searched = if (filter.query.isBlank()) {
+            baseSongs
         } else {
             val q = filter.query.trim().lowercase()
-            songs.filter { s ->
+            baseSongs.filter { s ->
                 s.title.lowercase().contains(q) ||
                     s.artist.lowercase().contains(q) ||
                     s.album.lowercase().contains(q) ||
@@ -156,10 +184,11 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
         }
 
         val modeFiltered = searched.filter { s ->
-            val matchesMode = if (filter.mode == LibraryViewMode.NEEDS_ACTION) {
-                s.needsAnyAttention
-            } else {
-                true
+            val matchesMode = when (filter.mode) {
+                LibraryViewMode.NEEDS_ACTION -> s.isPendingOrMissingInfo
+                LibraryViewMode.UNCONVERTED -> s.isUnconvertedPending
+                LibraryViewMode.MISSING_INFO -> s.hasMissingInfo
+                else -> true
             }
             val matchesArtist = filter.artist == null || s.artist.equals(filter.artist, ignoreCase = true)
             val matchesAlbum = filter.album == null || s.album.equals(filter.album, ignoreCase = true)
@@ -190,7 +219,7 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
                     songCount = list.size,
                     albumCount = list.map { it.album }.distinct().size,
                     artworkUri = list.firstOrNull { it.albumArtUri != null }?.albumArtUri,
-                    incompatibleCount = list.count { it.needsAnyAttention }
+                    incompatibleCount = list.count { it.isPendingOrMissingInfo }
                 )
             }
             .sortedBy { it.name.lowercase() }
@@ -204,7 +233,7 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
                     songCount = list.size,
                     artworkUri = list.firstOrNull { it.albumArtUri != null }?.albumArtUri,
                     songIds = list.map { it.id },
-                    incompatibleCount = list.count { it.needsAnyAttention }
+                    incompatibleCount = list.count { it.isPendingOrMissingInfo }
                 )
             }
             .sortedBy { it.name.lowercase() }
@@ -213,6 +242,7 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
             isLoading = status.isLoading,
             hasAudioPermission = status.hasPermission,
             allSongs = songs,
+            visibleSongs = baseSongs,
             filteredSongs = sorted,
             artists = artists,
             albums = albums,
@@ -222,7 +252,9 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
             activeArtistFilter = filter.artist,
             activeAlbumFilter = filter.album,
             selectedSongIds = status.selectedIds,
-            isBusySaving = status.isBusySaving
+            isBusySaving = status.isBusySaving,
+            hideConvertedFiles = prefs.hideConvertedFiles,
+            hiddenConvertedCount = hiddenConvertedCount
         )
     }.stateIn(
         scope = viewModelScope,
@@ -669,6 +701,18 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
                             durationMs = song.durationMs,
                             organizeByArtistAlbum = preferences.value.organizeByArtistAlbum
                         )
+                        val newKeys = buildList {
+                            add(song.contentUri.toString())
+                            song.conversionSignature()?.let { add(it) }
+                            val draftTitle = draft.title.trim().lowercase()
+                            val draftArtist = draft.artist.trim().lowercase()
+                            if (draftTitle.isNotBlank() && draftArtist.isNotBlank() && draftArtist != "artista desconocido") {
+                                add("$draftTitle||$draftArtist")
+                            }
+                        }
+                        _sessionConvertedKeys.update { it + newKeys }
+                        prefsRepo.markSongsConverted(newKeys)
+
                         val doneMs = SystemClock.elapsedRealtime()
                         updateJob(nextJob.id) {
                             it.copy(
@@ -831,6 +875,10 @@ class PodForgeViewModel(application: Application) : AndroidViewModel(application
 
     fun setOrganizeByArtistAlbum(enabled: Boolean) {
         viewModelScope.launch { prefsRepo.setOrganizeByArtistAlbum(enabled) }
+    }
+
+    fun setHideConvertedFiles(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setHideConvertedFiles(enabled) }
     }
 
     fun setDarkTheme(enabled: Boolean) {

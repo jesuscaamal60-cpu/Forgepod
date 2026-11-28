@@ -216,7 +216,8 @@ class MusicLibraryRepository(private val context: Context) {
                         artWidthPx = probed.artWidthPx,
                         artHeightPx = probed.artHeightPx,
                         isSafImported = false,
-                        isPodForgeExport = isPodForgeExport
+                        isPodForgeExport = isPodForgeExport,
+                        hasMissingTitle = probed.title.isNullOrBlank()
                     )
                     val (status, reasons) = AudioMetadataProber.evaluateCompatibility(baseSong, model)
                     result += baseSong.copy(compatibilityStatus = status, compatibilityReasons = reasons)
@@ -280,7 +281,8 @@ class MusicLibraryRepository(private val context: Context) {
                 artWidthPx = probed.artWidthPx,
                 artHeightPx = probed.artHeightPx,
                 isSafImported = true,
-                isPodForgeExport = false
+                isPodForgeExport = false,
+                hasMissingTitle = probed.title.isNullOrBlank()
             )
             val (status, reasons) = AudioMetadataProber.evaluateCompatibility(baseSong, model)
             baseSong.copy(compatibilityStatus = status, compatibilityReasons = reasons)
@@ -534,6 +536,32 @@ class MusicLibraryRepository(private val context: Context) {
                 .trim()
                 .take(70)
             return cleaned.ifBlank { fallback }
+        }
+
+        fun enrichConvertedFlags(
+            songs: List<SongItem>,
+            persistedKeys: Set<String>
+        ): List<SongItem> {
+            val exportSignatures = songs
+                .asSequence()
+                .filter { it.isPodForgeExport }
+                .mapNotNull { it.conversionSignature() }
+                .toSet()
+
+            return songs.map { song ->
+                if (song.isPodForgeExport) {
+                    song
+                } else {
+                    val uriMatch = song.contentUri.toString() in persistedKeys
+                    val sig = song.conversionSignature()
+                    val sigMatch = sig != null && (sig in persistedKeys || sig in exportSignatures)
+                    if (uriMatch || sigMatch) {
+                        song.copy(isConvertedSource = true)
+                    } else {
+                        song
+                    }
+                }
+            }
         }
     }
 }

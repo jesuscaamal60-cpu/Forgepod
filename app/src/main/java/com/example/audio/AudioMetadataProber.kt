@@ -211,6 +211,11 @@ object AudioMetadataProber {
             reasons += "Carátula muy grande (${song.artWidthPx}×${song.artHeightPx}): conviene optimizarla"
         }
 
+        if (song.hasMissingTitle) {
+            needsOptimization = true
+            reasons += "Falta título en etiquetas"
+        }
+
         if (song.artist.isBlank() || song.artist == "Artista desconocido" ||
             song.album.isBlank() || song.album == "Álbum desconocido"
         ) {

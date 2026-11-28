@@ -43,6 +43,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Transform
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -134,7 +136,8 @@ fun LibraryScreen(
         genre: String?,
         coverArtJpeg: ByteArray?
     ) -> Unit,
-    onEnqueueBatchOptimize: (List<SongItem>) -> Unit
+    onEnqueueBatchOptimize: (List<SongItem>) -> Unit,
+    onToggleHideConverted: (Boolean) -> Unit
 ) {
     var showSortMenu by remember { mutableStateOf(false) }
     var showBatchEditDialog by remember { mutableStateOf(false) }
@@ -187,7 +190,7 @@ fun LibraryScreen(
                     }
                     IconButton(
                         onClick = {
-                            val chosen = state.allSongs.filter { it.id in state.selectedSongIds }
+                            val chosen = state.visibleSongs.filter { it.id in state.selectedSongIds }
                             onEnqueueBatchOptimize(chosen)
                         },
                         modifier = Modifier
@@ -309,10 +312,10 @@ fun LibraryScreen(
                 } else {
                     // Telemetry summary bar
                     LibraryTelemetryStrip(
-                        total = state.allSongs.size,
+                        total = state.visibleSongs.size,
                         compatible = state.compatibleCount,
-                        needsConversion = state.needsConversionCount,
-                        needsOptimization = state.needsOptimizationCount,
+                        pending = state.pendingCount,
+                        hasUnconverted = state.needsConversionCount > 0,
                         onFilterNeedsAction = { onViewModeChange(LibraryViewMode.NEEDS_ACTION) }
                     )
 
@@ -341,7 +344,7 @@ fun LibraryScreen(
                             .testTag("library_search_input")
                     )
 
-                    // View mode filter chips
+                    // View mode filter chips + Hide converted toggle
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -349,9 +352,40 @@ fun LibraryScreen(
                             .padding(horizontal = 16.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        FilterChip(
+                            selected = state.hideConvertedFiles,
+                            onClick = { onToggleHideConverted(!state.hideConvertedFiles) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (state.hideConvertedFiles) {
+                                        Icons.Filled.VisibilityOff
+                                    } else {
+                                        Icons.Filled.Visibility
+                                    },
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = {
+                                val countPart = if (state.hiddenConvertedCount > 0) {
+                                    " (${state.hiddenConvertedCount})"
+                                } else {
+                                    ""
+                                }
+                                Text("Ocultar convertidos$countPart")
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            ),
+                            modifier = Modifier.testTag("toggle_hide_converted_chip")
+                        )
+
                         LibraryViewMode.entries.forEach { mode ->
                             val badgeCount = when (mode) {
-                                LibraryViewMode.NEEDS_ACTION -> state.needsConversionCount + state.needsOptimizationCount
+                                LibraryViewMode.NEEDS_ACTION -> state.pendingCount
+                                LibraryViewMode.UNCONVERTED -> state.needsConversionCount
+                                LibraryViewMode.MISSING_INFO -> state.missingInfoCount
                                 else -> null
                             }
                             val label = if (badgeCount != null && badgeCount > 0) {
@@ -456,8 +490,13 @@ fun LibraryScreen(
                                 }
                             }
                         }
-                        LibraryViewMode.SONGS, LibraryViewMode.NEEDS_ACTION -> {
-                            val needsConversionList = state.filteredSongs.filter { it.needsConversion }
+                        LibraryViewMode.SONGS,
+                        LibraryViewMode.NEEDS_ACTION,
+                        LibraryViewMode.UNCONVERTED,
+                        LibraryViewMode.MISSING_INFO -> {
+                            val needsConversionList = state.filteredSongs.filter { it.isUnconvertedPending }
+                            val showBatchBanner = (state.viewMode == LibraryViewMode.NEEDS_ACTION ||
+                                state.viewMode == LibraryViewMode.UNCONVERTED) && needsConversionList.isNotEmpty()
                             LazyColumn(
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(
@@ -468,7 +507,7 @@ fun LibraryScreen(
                                 ),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                if (state.viewMode == LibraryViewMode.NEEDS_ACTION && needsConversionList.isNotEmpty()) {
+                                if (showBatchBanner) {
                                     item(key = "batch_optimize_banner") {
                                         Surface(
                                             color = MaterialTheme.colorScheme.primaryContainer,
@@ -489,7 +528,7 @@ fun LibraryScreen(
                                                 Spacer(Modifier.width(12.dp))
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Text(
-                                                        text = "${needsConversionList.size} pista(s) incompatibles con iPod",
+                                                        text = "${needsConversionList.size} pista(s) por convertir para iPod",
                                                         style = MaterialTheme.typography.titleSmall
                                                     )
                                                     Text(
@@ -518,7 +557,7 @@ fun LibraryScreen(
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(vertical = 40.dp),
+                                                .padding(vertical = 40.dp, horizontal = 16.dp),
                                             horizontalAlignment = Alignment.CenterHorizontally
                                         ) {
                                             Icon(
@@ -528,15 +567,32 @@ fun LibraryScreen(
                                                 modifier = Modifier.size(44.dp)
                                             )
                                             Spacer(Modifier.height(10.dp))
-                                            Text(
-                                                text = if (state.viewMode == LibraryViewMode.NEEDS_ACTION) {
-                                                    "¡Toda tu biblioteca está lista para iPod!"
-                                                } else {
+                                            val emptyMsg = when {
+                                                state.hideConvertedFiles && state.visibleSongs.isEmpty() && state.hiddenConvertedCount > 0 ->
+                                                    "Todas las pistas convertidas están ocultas (${state.hiddenConvertedCount})."
+                                                state.viewMode == LibraryViewMode.UNCONVERTED ->
+                                                    "No hay archivos pendientes por convertir."
+                                                state.viewMode == LibraryViewMode.MISSING_INFO ->
+                                                    "Todas las canciones visibles tienen título, artista, álbum y carátula."
+                                                state.viewMode == LibraryViewMode.NEEDS_ACTION ->
+                                                    "¡No hay canciones pendientes ni con información faltante!"
+                                                else ->
                                                     "No hay canciones que coincidan con el filtro."
-                                                },
+                                            }
+                                            Text(
+                                                text = emptyMsg,
                                                 style = MaterialTheme.typography.bodyMedium,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
+                                            if (state.hideConvertedFiles && state.hiddenConvertedCount > 0 && state.visibleSongs.isEmpty()) {
+                                                Spacer(Modifier.height(10.dp))
+                                                OutlinedButton(
+                                                    onClick = { onToggleHideConverted(false) },
+                                                    modifier = Modifier.testTag("show_hidden_converted_button")
+                                                ) {
+                                                    Text("Mostrar convertidos")
+                                                }
+                                            }
                                         }
                                     }
                                 } else {
@@ -654,8 +710,8 @@ fun LibraryScreen(
 private fun LibraryTelemetryStrip(
     total: Int,
     compatible: Int,
-    needsConversion: Int,
-    needsOptimization: Int,
+    pending: Int,
+    hasUnconverted: Boolean,
     onFilterNeedsAction: () -> Unit
 ) {
     Row(
@@ -677,9 +733,9 @@ private fun LibraryTelemetryStrip(
             modifier = Modifier.weight(1f)
         )
         TelemetryStatCard(
-            value = (needsConversion + needsOptimization).toString(),
-            label = "Por mejorar",
-            accent = if (needsConversion > 0) MaterialTheme.colorScheme.primary else WarnAmber,
+            value = pending.toString(),
+            label = "Pendientes",
+            accent = if (hasUnconverted) MaterialTheme.colorScheme.primary else WarnAmber,
             onClick = onFilterNeedsAction,
             modifier = Modifier.weight(1f)
         )
@@ -832,6 +888,20 @@ private fun SongRowCard(
                         )
                     }
                     CompatibilityBadge(status = song.compatibilityStatus, compact = true)
+                    if (song.isConvertedOrExport) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = if (song.isPodForgeExport) "PodForge" else "Convertida",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                maxLines = 1
+                            )
+                        }
+                    }
                 }
             }
 
